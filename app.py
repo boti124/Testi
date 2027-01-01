@@ -1043,26 +1043,71 @@ async def uploader_startup(app):
     app.create_task(uploader_loop(app), name="scheduled-media-uploader")
 
 
-async def promote_guarded_admin(context, group_id, admin_id):
-    await ensure_group(group_id)
+GUARD_RIGHTS = (
+    ("can_change_info", "تغییر اطلاعات گروه"),
+    ("can_delete_messages", "حذف پیام‌ها"),
+    ("can_invite_users", "دعوت اعضا"),
+    ("can_restrict_members", "مسدودسازی و محدودکردن اعضا"),
+    ("can_pin_messages", "سنجاق‌کردن پیام‌ها"),
+    ("can_promote_members", "ارتقای ادمین‌ها"),
+    ("can_manage_chat", "مدیریت گروه"),
+    ("can_manage_video_chats", "مدیریت گفت‌وگوی صوتی"),
+    ("can_manage_topics", "مدیریت موضوع‌ها"),
+)
+
+
+async def available_guard_rights(context, group_id):
     bot_member = await context.bot.get_chat_member(group_id, context.bot.id)
     if str(bot_member.status).lower() != "administrator" or not getattr(bot_member, "can_promote_members", False):
         raise RuntimeError("ربات باید در گروه ادمین و دارای دسترسی ارتقای اعضا باشد.")
+    return {right for right, _ in GUARD_RIGHTS if getattr(bot_member, right, False)}
+
+
+def guard_rights_keyboard(selected, available):
+    rows = [
+        [InlineKeyboardButton(
+            f"{'✅' if right in selected else '▫️'} {label}",
+            callback_data=f"guard:toggle:{right}",
+        )]
+        for right, label in GUARD_RIGHTS if right in available
+    ]
+    rows.append([InlineKeyboardButton("تأیید و ارتقا", callback_data="guard:confirm")])
+    rows.append([InlineKeyboardButton("لغو", callback_data="guard:cancel")])
+    return InlineKeyboardMarkup(rows)
+
+
+async def promote_guarded_admin(context, group_id, admin_id, title="", permissions=None):
+    await ensure_group(group_id)
+    available = await available_guard_rights(context, group_id)
     target_member = await context.bot.get_chat_member(group_id, admin_id)
     if str(target_member.status).lower() in ("left", "kicked"):
         raise RuntimeError("کاربر باید ابتدا عضو گروه باشد.")
+    if str(target_member.status).lower() == "creator":
+        raise RuntimeError("مالک گروه را نمی‌توان با ربات ارتقا داد.")
+    if title and (await context.bot.get_chat(group_id)).type != "supergroup":
+        raise ValueError("عنوان دلخواه ادمین فقط در سوپرگروه قابل ثبت است.")
+    selected = available if permissions is None else set(permissions)
+    if not selected:
+        raise ValueError("حداقل یک دسترسی برای ادمین انتخاب کن.")
+    if not selected.issubset(available):
+        raise ValueError("ربات اجازهٔ واگذاری یکی از دسترسی‌های انتخاب‌شده را ندارد.")
     promoted = await context.bot.promote_chat_member(
         group_id, admin_id,
-        can_change_info=True, can_delete_messages=True, can_invite_users=True,
-        can_restrict_members=True, can_pin_messages=True, can_promote_members=True,
-        can_manage_chat=True, can_manage_video_chats=True, can_post_messages=False,
-        can_edit_messages=False, can_manage_topics=True
+        **{right: right in selected for right, _ in GUARD_RIGHTS},
+        can_post_messages=False, can_edit_messages=False,
     )
     if not promoted:
         raise RuntimeError("تلگرام ارتقای ادمین را تأیید نکرد.")
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("INSERT OR IGNORE INTO selected_admins VALUES(?,?)", (group_id, admin_id))
         await db.commit()
+    if title:
+        try:
+            await context.bot.set_chat_administrator_custom_title(group_id, admin_id, title)
+        except Exception as exc:
+            raise RuntimeError(
+                f"ادمین ارتقا یافت و تحت حفاظت ثبت شد، اما ثبت عنوان انجام نشد: {type(exc).__name__}: {exc}"
+            ) from exc
 
 
 async def owner_admin_commands(update, context, message):
@@ -1176,6 +1221,61 @@ async def panel_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.answer("دسترسی ندارید.", show_alert=True)
         return
     data = query.data or ""
+    if data.startswith("guard:"):
+        if context.user_data.get("panel_pending") != "guard_rights":
+            await query.answer("این مرحله منقضی شده؛ دوباره از پنل شروع کن.", show_alert=True)
+            return
+        selected = context.user_data.get("guard_selected_rights", set())
+        available = context.user_data.get("guard_available_rights", set())
+        if data.startswith("guard:toggle:"):
+            right = data.removeprefix("guard:toggle:")
+            if right not in available:
+                await query.answer("این دسترسی برای ربات مجاز نیست.", show_alert=True)
+                return
+            if right in selected:
+                selected.remove(right)
+            else:
+                selected.add(right)
+            context.user_data["guard_selected_rights"] = selected
+            await query.answer()
+            await query.edit_message_reply_markup(
+                reply_markup=guard_rights_keyboard(selected, available)
+            )
+            return
+        if data == "guard:cancel":
+            for key in ("panel_pending", "guard_group_id", "guard_admin_id", "guard_title",
+                        "guard_available_rights", "guard_selected_rights"):
+                context.user_data.pop(key, None)
+            await query.answer("عملیات لغو شد.")
+            await query.message.reply_text("افزودن ادمین لغو شد.", reply_markup=guard_keyboard())
+            return
+        if data == "guard:confirm":
+            if not selected:
+                await query.answer("حداقل یک دسترسی انتخاب کن.", show_alert=True)
+                return
+            group_id = context.user_data["guard_group_id"]
+            admin_id = context.user_data["guard_admin_id"]
+            title = context.user_data["guard_title"]
+            try:
+                await promote_guarded_admin(context, group_id, admin_id, title, selected)
+            except Exception as exc:
+                log.exception("Guarded admin promotion failed")
+                await query.answer("ارتقا انجام نشد؛ جزئیات در پیام ربات آمده است.", show_alert=True)
+                await query.message.reply_text(
+                    f"ارتقا انجام نشد: {type(exc).__name__}: {exc}"
+                )
+                return
+            for key in ("panel_pending", "guard_group_id", "guard_admin_id", "guard_title",
+                        "guard_available_rights", "guard_selected_rights"):
+                context.user_data.pop(key, None)
+            await query.answer("ادمین ارتقا یافت.")
+            await query.message.reply_text(
+                f"ادمین {admin_id} ارتقا یافت و تحت حفاظت ضدتبر قرار گرفت.",
+                reply_markup=guard_keyboard(),
+            )
+            return
+        await query.answer()
+        return
     if data == "ui:home":
         await query.answer()
         await query.edit_message_text("پنل مدیریت ربات", reply_markup=main_panel_keyboard())
@@ -1396,6 +1496,38 @@ async def panel_private_text(update: Update, context: ContextTypes.DEFAULT_TYPE)
             await msg.reply_text(f" ورود کامل نشد: {type(exc).__name__}: {exc}")
             return
     try:
+        if action.startswith("guard_add_admin:"):
+            group_id = int(action.split(":", 1)[1])
+            if not value.isdigit() or int(value) <= 0:
+                raise ValueError("شناسه ادمین باید یک عدد مثبت باشد.")
+            admin_id = int(value)
+            available = await available_guard_rights(context, group_id)
+            target_member = await context.bot.get_chat_member(group_id, admin_id)
+            if str(target_member.status).lower() in ("left", "kicked"):
+                raise ValueError("کاربر باید ابتدا عضو گروه باشد.")
+            context.user_data.update({
+                "guard_group_id": group_id,
+                "guard_admin_id": admin_id,
+                "guard_available_rights": available,
+            })
+            context.user_data["panel_pending"] = "guard_add_title"
+            await msg.reply_text("عنوان دلخواه ادمین را بفرست (حداکثر ۱۶ نویسه)؛ برای بدون عنوان «-» بفرست.")
+            return
+        elif action == "guard_add_title":
+            title = "" if value == "-" else value
+            if len(title) > 16 or any(ord(char) < 32 for char in title):
+                raise ValueError("عنوان باید حداکثر ۱۶ نویسه و بدون نویسهٔ کنترلی باشد.")
+            available = context.user_data.get("guard_available_rights", set())
+            if not available:
+                raise RuntimeError("ربات دسترسی قابل واگذاری ندارد.")
+            context.user_data["guard_title"] = title
+            context.user_data["guard_selected_rights"] = set()
+            context.user_data["panel_pending"] = "guard_rights"
+            await msg.reply_text(
+                "دسترسی‌های موردنیاز را انتخاب کن. فقط دسترسی‌هایی که خود ربات دارد نمایش داده می‌شوند:",
+                reply_markup=guard_rights_keyboard(set(), available),
+            )
+            return
         if action in ("dup_on", "dup_off", "edit_on", "edit_off", "guard_list", "guard_on", "guard_off", "cleanup"):
             if not re.fullmatch(r"-[1-9][0-9]{0,15}", value):
                 raise ValueError("شناسه گروه باید به شکل عدد منفی و معتبر باشد.")
@@ -1542,7 +1674,7 @@ def main():
     app = Application.builder().token(BOT_TOKEN).post_init(on_startup).build()
     app.add_handler(CommandHandler(["start", "panel", "commands", "help"], command_panel))
     app.add_handler(CommandHandler("cleanup", cleanup_command))
-    app.add_handler(CallbackQueryHandler(panel_callback, pattern=r"^ui:"))
+    app.add_handler(CallbackQueryHandler(panel_callback, pattern=r"^(?:ui:|guard:)"))
     app.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.TEXT & ~filters.COMMAND, panel_private_text))
     app.add_handler(MessageHandler(filters.ALL & filters.ChatType.GROUPS, message_handler))
     app.add_handler(CallbackQueryHandler(cleanup_callback, pattern=r"^cl:"))
