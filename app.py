@@ -799,6 +799,11 @@ async def uploader_init_db():
             day TEXT PRIMARY KEY,
             sent INTEGER NOT NULL DEFAULT 0
         );
+        CREATE TABLE IF NOT EXISTS uploader_daily_items(
+            day TEXT NOT NULL,
+            media_id INTEGER NOT NULL,
+            PRIMARY KEY(day,media_id)
+        );
         """)
         cur = await db.execute("PRAGMA table_info(uploader_config)")
         uploader_columns = {row[1] for row in await cur.fetchall()}
@@ -904,6 +909,8 @@ async def handle_panel_media(update: Update, context: ContextTypes.DEFAULT_TYPE)
             if os.path.exists(temp_path): os.remove(temp_path)
             raise
         return
+    if pending == "upload_collect":
+        return
     if not pending or not pending.startswith("direct_media_file_"):
         return
     context.user_data["_skip_uploader_once"] = True
@@ -915,9 +922,11 @@ async def handle_panel_media(update: Update, context: ContextTypes.DEFAULT_TYPE)
         return
     try:
         if media_type == "photo" and msg.photo:
-            await context.bot.send_photo(target_id, msg.photo[-1].file_id, caption=msg.caption or None)
+            await context.bot.send_photo(target_id, msg.photo[-1].file_id)
         elif media_type == "video" and msg.video:
-            await context.bot.send_video(target_id, msg.video.file_id, caption=msg.caption or None)
+            await context.bot.send_video(target_id, msg.video.file_id)
+        elif media_type == "animation" and msg.animation:
+            await context.bot.send_animation(target_id, msg.animation.file_id)
         elif media_type == "sticker" and msg.sticker:
             await context.bot.send_sticker(target_id, msg.sticker.file_id)
         else:
@@ -952,14 +961,22 @@ async def uploader_private_media(update: Update, context: ContextTypes.DEFAULT_T
     if not file_id:
         return
     await uploader_init_db()
-    caption = msg.caption or ""
     async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("INSERT INTO uploader_media(media_type,file_id,caption) VALUES(?,?,?)",
-                         (media_type, file_id, caption))
+        await db.execute("INSERT INTO uploader_media(media_type,file_id,caption) VALUES(?,?, '')",
+                         (media_type, file_id))
         await db.commit()
         cur = await db.execute("SELECT COUNT(*) FROM uploader_media")
         count = int((await cur.fetchone())[0])
-    await msg.reply_text(f"به صف اضافه شد ({media_type}). تعداد رسانه‌ها: {count}")
+    context.user_data["upload_added_count"] = context.user_data.get("upload_added_count", 0) + 1
+    await msg.reply_text(f"ثبت شد ({count}).")
+
+
+async def uploader_done(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await owner_only(update) or context.user_data.get("panel_pending") != "upload_collect":
+        return
+    count = context.user_data.pop("upload_added_count", 0)
+    context.user_data.pop("panel_pending", None)
+    await update.effective_message.reply_text(f"ثبت شد: {count} محتوا.")
 
 async def uploader_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
@@ -1005,25 +1022,34 @@ async def uploader_loop(app):
                 await asyncio.sleep(min((scheduled-now).total_seconds(), 30)); continue
             day = now.date().isoformat()
             async with aiosqlite.connect(DB_PATH) as db:
-                cur = await db.execute("SELECT id,media_type,file_id,caption FROM uploader_media ORDER BY id")
+                cur = await db.execute("""
+                    SELECT m.id,m.media_type,m.file_id
+                    FROM uploader_media AS m
+                    LEFT JOIN uploader_daily_items AS d ON d.day=? AND d.media_id=m.id
+                    WHERE d.media_id IS NULL ORDER BY m.id
+                """, (day,))
                 media = await cur.fetchall()
             if not media:
                 await asyncio.sleep(5); continue
-            for item_id, media_type, file_id, caption in media:
+            for item_id, media_type, file_id in media:
                 target, start_time, enabled, enabled_since = await uploader_config()
                 if not enabled: break
                 try:
                     if media_type == "photo":
-                        await app.bot.send_photo(target, file_id, caption=caption or None)
+                        await app.bot.send_photo(target, file_id)
                     elif media_type == "video":
-                        await app.bot.send_video(target, file_id, caption=caption or None)
+                        await app.bot.send_video(target, file_id)
                     elif media_type == "animation":
-                        await app.bot.send_animation(target, file_id, caption=caption or None)
+                        await app.bot.send_animation(target, file_id)
                     elif media_type == "sticker":
                         await app.bot.send_sticker(target, file_id)
                     else:
-                        await app.bot.send_document(target, file_id, caption=caption or None)
+                        await app.bot.send_document(target, file_id)
                     async with aiosqlite.connect(DB_PATH) as db:
+                        await db.execute(
+                            "INSERT OR IGNORE INTO uploader_daily_items(day,media_id) VALUES(?,?)",
+                            (day, item_id),
+                        )
                         await db.execute("""INSERT INTO uploader_daily(day,sent) VALUES(?,1)
                             ON CONFLICT(day) DO UPDATE SET sent=sent+1""", (day,))
                         await db.commit()
@@ -1169,7 +1195,7 @@ def guard_keyboard():
 
 def uploader_panel_keyboard():
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton(" تنظیم گروه مقصد", callback_data="ui:upload_target")],
+        [InlineKeyboardButton(" تنظیم گروه و افزودن محتوا", callback_data="ui:upload_target")],
         [InlineKeyboardButton(" تنظیم ساعت ارسال", callback_data="ui:upload_time")],
         [InlineKeyboardButton(" روشن‌کردن زمان‌بندی", callback_data="ui:upload_on"), InlineKeyboardButton(" خاموش‌کردن", callback_data="ui:upload_off")],
         [InlineKeyboardButton(" وضعیت آپلودر", callback_data="ui:upload_status")],
@@ -1299,12 +1325,12 @@ async def panel_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "نوع رسانه‌ای را برای ارسال مستقیم به گروه انتخاب کن:",
             reply_markup=InlineKeyboardMarkup([
                 [InlineKeyboardButton(" عکس", callback_data="ui:direct_photo"), InlineKeyboardButton(" ویدئو", callback_data="ui:direct_video")],
-                [InlineKeyboardButton(" استیکر", callback_data="ui:direct_sticker")],
+                [InlineKeyboardButton(" استیکر", callback_data="ui:direct_sticker"), InlineKeyboardButton(" GIF", callback_data="ui:direct_animation")],
                 [InlineKeyboardButton(" بازگشت", callback_data="ui:home")]
             ])
         )
         return
-    if data in ("ui:direct_photo", "ui:direct_video", "ui:direct_sticker"):
+    if data in ("ui:direct_photo", "ui:direct_video", "ui:direct_sticker", "ui:direct_animation"):
         media_type = data.split("_")[-1]
         context.user_data["direct_media_type"] = media_type
         await query.answer()
@@ -1596,7 +1622,7 @@ async def panel_private_text(update: Update, context: ContextTypes.DEFAULT_TYPE)
             context.user_data["direct_media_target"] = target_id
             media_type = context.user_data.get("direct_media_type", "photo")
             context.user_data["panel_pending"] = f"direct_media_file_{media_type}"
-            await msg.reply_text(f"اکنون { {'photo':'عکس','video':'ویدئو','sticker':'استیکر'}.get(media_type, media_type) } را ارسال کن؛ این ارسال مستقل از آپلودر زمان‌بندی‌شده است.")
+            await msg.reply_text(f"اکنون { {'photo':'عکس','video':'ویدئو','sticker':'استیکر','animation':'GIF'}.get(media_type, media_type) } را ارسال کن.")
         elif action == "upload_target":
             if not re.fullmatch(r"-[1-9][0-9]{0,15}", value):
                 raise ValueError("شناسه گروه باید عددی و منفی باشد.")
@@ -1612,7 +1638,9 @@ async def panel_private_text(update: Update, context: ContextTypes.DEFAULT_TYPE)
             async with aiosqlite.connect(DB_PATH) as db:
                 await db.execute("UPDATE uploader_config SET target_id=? WHERE id=1", (int(value),))
                 await db.commit()
-            await msg.reply_text(f" گروه مقصد ثبت شد: {value}", reply_markup=uploader_panel_keyboard())
+            context.user_data["panel_pending"] = "upload_collect"
+            context.user_data["upload_added_count"] = 0
+            await msg.reply_text("محتوا را بفرست؛ پایان: /done")
         elif action == "upload_time":
             if not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", value):
                 raise ValueError("ساعت باید به شکل HH:MM باشد؛ نمونه 21:30")
@@ -1674,6 +1702,7 @@ def main():
     app = Application.builder().token(BOT_TOKEN).post_init(on_startup).build()
     app.add_handler(CommandHandler(["start", "panel", "commands", "help"], command_panel))
     app.add_handler(CommandHandler("cleanup", cleanup_command))
+    app.add_handler(CommandHandler("done", uploader_done))
     app.add_handler(CallbackQueryHandler(panel_callback, pattern=r"^(?:ui:|guard:)"))
     app.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.TEXT & ~filters.COMMAND, panel_private_text))
     app.add_handler(MessageHandler(filters.ALL & filters.ChatType.GROUPS, message_handler))
