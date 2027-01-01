@@ -1,0 +1,984 @@
+import os
+import re
+import time
+import asyncio
+import inspect
+import logging
+import secrets
+from dataclasses import dataclass, field
+from time import monotonic
+from datetime import timezone, datetime, timedelta, UTC
+
+import aiosqlite
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, CopyTextButton
+from telegram.ext import Application, MessageHandler, ChatMemberHandler, ContextTypes, filters, CommandHandler, CallbackQueryHandler
+
+try:
+    from telethon import TelegramClient, errors as tl_errors, functions as tl_functions, types as tl_types
+except ImportError:
+    TelegramClient = None
+    tl_errors = tl_functions = tl_types = None
+
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+OWNER_ID = int(os.getenv("OWNER_ID", "8801803105"))
+API_ID = os.getenv("TELETHON_API_ID", "12010248").strip()
+API_HASH = os.getenv("TELETHON_API_HASH", "25692897cdcab37afe96cf89e18b8f8d").strip()
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DATA_DIR = os.path.join(BASE_DIR, "data")
+DB_PATH = os.path.join(DATA_DIR, "moderation.sqlite3")
+SESSION_PATH = os.path.join(DATA_DIR, "owner_user.session")
+DUPLICATE_WARNING = "الیوت ننتو بگاد اینجا مگه جای الصاقه؟"
+DUPLICATE_MIN_LENGTH = 200
+DUPLICATE_MIN_MATCH = 80
+EDIT_POLL_SECONDS = 5
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+log = logging.getLogger("group-moderation")
+owner_client = None
+watcher_tasks = {}
+group_locks = {}
+
+async def init_db():
+    os.makedirs(DATA_DIR, exist_ok=True)
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.executescript("""
+        CREATE TABLE IF NOT EXISTS group_settings(
+            group_id INTEGER PRIMARY KEY,
+            duplicate_enabled INTEGER NOT NULL DEFAULT 0,
+            edit_lock_enabled INTEGER NOT NULL DEFAULT 0,
+            auto_demote_enabled INTEGER NOT NULL DEFAULT 1,
+            ban_limit INTEGER NOT NULL DEFAULT 10
+        );
+        CREATE TABLE IF NOT EXISTS message_cache(
+            group_id INTEGER NOT NULL,
+            message_id INTEGER NOT NULL,
+            user_id INTEGER,
+            body TEXT NOT NULL,
+            PRIMARY KEY(group_id,message_id)
+        );
+        CREATE TABLE IF NOT EXISTS selected_admins(
+            group_id INTEGER NOT NULL,
+            admin_id INTEGER NOT NULL,
+            PRIMARY KEY(group_id,admin_id)
+        );
+        CREATE TABLE IF NOT EXISTS edit_cursors(
+            group_id INTEGER PRIMARY KEY,
+            last_event_id INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS ban_events(
+            event_id INTEGER PRIMARY KEY,
+            group_id INTEGER NOT NULL,
+            admin_id INTEGER NOT NULL,
+            target_id INTEGER NOT NULL,
+            action_at REAL NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS demotion_claims(
+            group_id INTEGER NOT NULL,
+            admin_id INTEGER NOT NULL,
+            reason TEXT NOT NULL DEFAULT '',
+            PRIMARY KEY(group_id,admin_id)
+        );
+        """)
+        await db.commit()
+
+async def ensure_group(group_id):
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("INSERT OR IGNORE INTO group_settings(group_id) VALUES(?)", (int(group_id),))
+        await db.commit()
+
+async def group_settings(group_id):
+    await ensure_group(group_id)
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("SELECT duplicate_enabled,edit_lock_enabled,auto_demote_enabled,ban_limit FROM group_settings WHERE group_id=?", (int(group_id),))
+        row = await cur.fetchone()
+    return {"duplicate": bool(row[0]), "edit": bool(row[1]), "guard": bool(row[2]), "limit": int(row[3])}
+
+async def owner_only(update):
+    return bool(update.effective_user and update.effective_user.id == OWNER_ID)
+
+async def send_owner(context, text):
+    try:
+        await context.bot.send_message(OWNER_ID, text)
+    except Exception:
+        log.exception("Could not notify owner")
+
+def longest_common_run(a, b, minimum=DUPLICATE_MIN_MATCH):
+    if not a or not b:
+        return None
+    best = None
+    best_len = 0
+    checked = 0
+    for width in range(min(len(a), len(b)), minimum - 1, -1):
+        if width < best_len:
+            break
+        positions = {}
+        for i in range(0, len(b) - width + 1):
+            positions.setdefault(b[i:i + width], []).append(i)
+        for j in range(0, len(a) - width + 1):
+            needle = a[j:j + width]
+            for i in positions.get(needle, ()):
+                left_a, left_b = j, i
+                right_a, right_b = j + width, i + width
+                while left_a and left_b and a[left_a - 1] == b[left_b - 1]:
+                    left_a -= 1
+                    left_b -= 1
+                while right_a < len(a) and right_b < len(b) and a[right_a] == b[right_b]:
+                    right_a += 1
+                    right_b += 1
+                size = right_a - left_a
+                if size > best_len:
+                    best_len = size
+                    best = (a[left_a:right_a], left_a, left_b)
+                    if size == min(len(a), len(b)):
+                        return best
+                checked += 1
+                if checked > 12000:
+                    return best if best_len >= minimum else None
+    return best if best_len >= minimum else None
+
+async def cache_message(group_id, message, user_id, body):
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("INSERT OR REPLACE INTO message_cache(group_id,message_id,user_id,body) VALUES(?,?,?,?)",
+                         (int(group_id), int(message.message_id), int(user_id), body))
+        await db.execute("""DELETE FROM message_cache WHERE group_id=? AND message_id NOT IN
+                         (SELECT message_id FROM message_cache WHERE group_id=? ORDER BY message_id DESC LIMIT 500)""",
+                         (int(group_id), int(group_id)))
+        await db.commit()
+
+async def duplicate_guard(update, context, message, group_id):
+    body = message.text or message.caption or ""
+    if len(body) <= DUPLICATE_MIN_LENGTH:
+        return
+    try:
+        member = await context.bot.get_chat_member(group_id, update.effective_user.id)
+        if str(member.status).lower() in ("creator", "administrator"):
+            return
+    except Exception:
+        return
+    lock = group_locks.setdefault(group_id, asyncio.Lock())
+    async with lock:
+        await cache_message(group_id, message, update.effective_user.id, body)
+        async with aiosqlite.connect(DB_PATH) as db:
+            cur = await db.execute("SELECT message_id,body FROM message_cache WHERE group_id=? AND message_id<? ORDER BY message_id DESC",
+                                   (group_id, int(message.message_id)))
+            previous = await cur.fetchall()
+        match = None
+        for old_id, old_body in previous:
+            found = longest_common_run(body, old_body)
+            if found:
+                match = (int(old_id), old_body, found)
+                break
+        if not match:
+            return
+        old_id, old_body, (snippet, _, _) = match
+        async with aiosqlite.connect(DB_PATH) as db:
+            cur = await db.execute("INSERT OR IGNORE INTO duplicate_alerts(group_id,message_id) VALUES(?,?)",
+                                   (group_id, int(message.message_id)))
+            await db.commit()
+            if cur.rowcount == 0:
+                return
+        quote = snippet[:200]
+        for target_id in (old_id, int(message.message_id)):
+            try:
+                await context.bot.send_message(group_id, f"«{quote}»\n{DUPLICATE_WARNING}", reply_to_message_id=target_id)
+            except Exception:
+                log.exception("Duplicate alert failed")
+        for target_id in (old_id, int(message.message_id)):
+            try:
+                await context.bot.pin_chat_message(group_id, target_id, disable_notification=True)
+            except Exception:
+                log.exception("Could not pin duplicate")
+
+def telethon_signature(message):
+    media = getattr(message, "media", None)
+    if media is None:
+        return ("none", "")
+    document = getattr(media, "document", None)
+    photo = getattr(media, "photo", None)
+    if document is not None:
+        return (type(document).__name__, str(getattr(document, "id", "")))
+    if photo is not None:
+        return ("photo", str(getattr(photo, "id", "")))
+    return (type(media).__name__, str(getattr(media, "id", "")))
+
+def edited_messages(event):
+    action = getattr(event, "action", None)
+    old = getattr(action, "prev_message", None) or getattr(event, "old", None)
+    new = getattr(action, "new_message", None) or getattr(event, "new", None)
+    if old is None or new is None or not hasattr(old, "id") or not hasattr(new, "id"):
+        return None, None
+    return old, new
+
+async def process_edit_event(client, group_id, event):
+    old, new = edited_messages(event)
+    if old is None or telethon_signature(old) == telethon_signature(new):
+        return
+    try:
+        await client.delete_messages(int(group_id), [int(new.id)], revoke=True)
+        log.info("Removed changed-media edit in %s/%s", group_id, new.id)
+    except Exception:
+        log.exception("Failed to remove edited media")
+
+async def get_cursor(group_id):
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("SELECT last_event_id FROM edit_cursors WHERE group_id=?", (group_id,))
+        row = await cur.fetchone()
+    return int(row[0]) if row else None
+
+async def set_cursor(group_id, value):
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("""INSERT INTO edit_cursors(group_id,last_event_id) VALUES(?,?)
+                         ON CONFLICT(group_id) DO UPDATE SET last_event_id=MAX(last_event_id,excluded.last_event_id)""",
+                         (group_id, int(value)))
+        await db.commit()
+
+async def start_edit_watcher(group_id):
+    global owner_client
+    if owner_client is None or not owner_client.is_connected() or not await owner_client.is_user_authorized():
+        raise RuntimeError("سشن Telethon آماده نیست؛ ابتدا !session را در پیوی مین‌بات اجرا کنید.")
+    current = watcher_tasks.get(group_id)
+    if current and not current.done():
+        return
+    entity = await owner_client.get_entity(group_id)
+    cursor = await get_cursor(group_id)
+    if cursor is None:
+        cursor = 0
+        await set_cursor(group_id, cursor)
+    async def watcher():
+        nonlocal cursor
+        while True:
+            settings = await group_settings(group_id)
+            if not settings["edit"]:
+                return
+            try:
+                events = []
+                async for event in owner_client.iter_admin_log(entity, limit=None, edit=True, min_id=cursor):
+                    events.append(event)
+                current_cursor = cursor
+                for event in sorted(events, key=lambda item: int(getattr(item, "id", 0) or 0)):
+                    event_id = int(getattr(event, "id", 0) or 0)
+                    if event_id > current_cursor:
+                        await process_edit_event(owner_client, group_id, event)
+                        current_cursor = event_id
+                        await set_cursor(group_id, event_id)
+                cursor = current_cursor
+                await asyncio.sleep(EDIT_POLL_SECONDS)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("Recent Actions watcher failed for %s", group_id)
+                await asyncio.sleep(10)
+    watcher_tasks[group_id] = asyncio.create_task(watcher(), name=f"edit-lock-{group_id}")
+
+async def connect_owner_session():
+    global owner_client
+    if TelegramClient is None:
+        raise RuntimeError("Telethon نصب نیست.")
+    if not os.path.exists(SESSION_PATH):
+        raise RuntimeError("فایل سشن پیدا نشد؛ ابتدا !session را در پیوی نسخهٔ اصلی مین‌بات اجرا کنید و فایل owner_user.session را کنار این برنامه در پوشهٔ data قرار دهید.")
+    if owner_client is None:
+        owner_client = TelegramClient(SESSION_PATH, int(API_ID), API_HASH)
+    if not owner_client.is_connected():
+        await owner_client.connect()
+    if not await owner_client.is_user_authorized():
+        raise RuntimeError("سشن مجاز نیست؛ دوباره از !session در مین‌بات استفاده کنید.")
+    me = await owner_client.get_me()
+    if not me or int(me.id) != OWNER_ID:
+        raise RuntimeError("فایل سشن متعلق به OWNER_ID تنظیم‌شده نیست.")
+    return owner_client
+
+async def install_command(update, context, message):
+    raw = (message.text or "").strip().lower()
+    mapping = {
+        "install_elsag_gir!": ("duplicate_enabled", True),
+        "delete_elsag_gir!": ("duplicate_enabled", False),
+        "install_edit_lock!": ("edit_lock_enabled", True),
+        "delete_edit_lock!": ("edit_lock_enabled", False),
+    }
+    if raw not in mapping:
+        return False
+    if not await owner_only(update):
+        return True
+    chat = update.effective_chat
+    if not chat or chat.type not in ("group", "supergroup"):
+        await message.reply_text("این دستور فقط داخل گروه اجرا می‌شود.")
+        return True
+    column, enabled = mapping[raw]
+    await ensure_group(chat.id)
+    if enabled and column == "duplicate_enabled":
+        bot_member = await context.bot.get_chat_member(chat.id, context.bot.id)
+        if str(bot_member.status).lower() != "administrator" or not getattr(bot_member, "can_pin_messages", False):
+            await message.reply_text("مین‌بات باید ادمین و دارای دسترسی پین‌کردن پیام باشد.")
+            return True
+    if enabled and column == "edit_lock_enabled":
+        try:
+            client = await connect_owner_session()
+            entity = await client.get_entity(chat.id)
+            me = await client.get_me()
+            permissions = await client.get_permissions(entity, me)
+            if not getattr(permissions, "is_admin", False) or not getattr(permissions, "delete_messages", False):
+                await message.reply_text("سشن مالک باید در گروه ادمین و دارای دسترسی حذف پیام باشد.")
+                return True
+        except Exception as exc:
+            await message.reply_text(f"سشن آماده نیست: {type(exc).__name__}: {exc}")
+            return True
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(f"UPDATE group_settings SET {column}=? WHERE group_id=?", (int(enabled), chat.id))
+        await db.commit()
+    if enabled and column == "edit_lock_enabled":
+        await start_edit_watcher(chat.id)
+    if not enabled and column == "edit_lock_enabled":
+        task = watcher_tasks.pop(chat.id, None)
+        if task:
+            task.cancel()
+    await message.reply_text("✅ قابلیت فعال شد." if enabled else "✅ قابلیت غیرفعال شد.")
+    return True
+
+async def admin_ban_guard(update, context):
+    change = update.chat_member
+    chat = update.effective_chat
+    if not change or not chat or chat.type not in ("group", "supergroup"):
+        return
+    old = change.old_chat_member
+    new = change.new_chat_member
+    if str(old.status).lower() == "kicked" or str(new.status).lower() != "kicked":
+        return
+    settings = await group_settings(chat.id)
+    if not settings["guard"]:
+        return
+    actor = change.from_user
+    target = new.user
+    if not actor or actor.id in (OWNER_ID, context.bot.id):
+        return
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("SELECT 1 FROM selected_admins WHERE group_id=? AND admin_id=?", (chat.id, actor.id))
+        if not await cur.fetchone():
+            return
+    try:
+        actor_member = await context.bot.get_chat_member(chat.id, actor.id)
+        if str(actor_member.status).lower() != "administrator":
+            return
+    except Exception:
+        return
+    event_id = int(update.update_id)
+    action_at = change.date.timestamp() if getattr(change, "date", None) else time.time()
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("INSERT OR IGNORE INTO ban_events VALUES(?,?,?,?,?)",
+                               (event_id, chat.id, actor.id, target.id, action_at))
+        if cur.rowcount == 0:
+            return
+        await db.execute("DELETE FROM ban_events WHERE action_at<?", (time.time() - 30 * 86400,))
+        cur = await db.execute("SELECT COUNT(*) FROM ban_events WHERE group_id=? AND admin_id=? AND action_at>=?",
+                               (chat.id, actor.id, time.time() - 86400))
+        count = int((await cur.fetchone())[0])
+        cur = await db.execute("SELECT 1 FROM demotion_claims WHERE group_id=? AND admin_id=?", (chat.id, actor.id))
+        already = await cur.fetchone()
+        await db.commit()
+    if count <= 10 or already:
+        return
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("INSERT OR IGNORE INTO demotion_claims(group_id,admin_id,reason) VALUES(?,?,?)",
+                               (chat.id, actor.id, "guard_pending"))
+        await db.commit()
+        if cur.rowcount == 0:
+            return
+    try:
+        bot_member = await context.bot.get_chat_member(chat.id, context.bot.id)
+        if str(bot_member.status).lower() != "administrator" or not getattr(bot_member, "can_promote_members", False):
+            await send_owner(context, f"⚠️ سقف بن رد شد ولی مین‌بات دسترسی can_promote_members ندارد. گروه {chat.id}، ادمین {actor.id}، تعداد {count}")
+            return
+        await context.bot.promote_chat_member(chat.id, actor.id, **{
+            "can_change_info": False, "can_delete_messages": False, "can_invite_users": False,
+            "can_restrict_members": False, "can_pin_messages": False, "can_promote_members": False,
+            "can_manage_chat": False, "can_manage_video_chats": False, "can_post_messages": False,
+            "can_edit_messages": False, "can_manage_topics": False
+        })
+        reason = f"بیش از ۱۰ بن در ۲۴ ساعت؛ دسترسی ادمینی برداشته شد. تعداد: {count}"
+        async with aiosqlite.connect(DB_PATH) as db:
+            await db.execute("UPDATE demotion_claims SET reason=? WHERE group_id=? AND admin_id=?", (reason, chat.id, actor.id))
+            await db.commit()
+        await send_owner(context, f"🛡 ضدتبر اجرا شد\nگروه: {chat.title} ({chat.id})\nادمین: {actor.id}\nبن در ۲۴ ساعت: {count}\nدسترسی ادمینی برداشته شد.")
+    except Exception as exc:
+        log.exception("Admin demotion failed")
+        await send_owner(context, f"⚠️ ضدتبر نتوانست ادمین {actor.id} را در گروه {chat.id} تنزل دهد: {type(exc).__name__}: {exc}")
+
+
+
+
+                                                                                
+CLEANUP_PREVIEW_SECONDS = 300
+CLEANUP_KICK_SECONDS = 120
+cleanup_previews = {}
+cleanup_busy = set()
+
+@dataclass
+class CleanupPreview:
+    chat_id: int
+    chat_title: str
+    actor_id: int
+    targets: list
+    basic_group: bool = False
+    token: str = field(default_factory=lambda: secrets.token_urlsafe(10))
+    action: str | None = None
+    running: bool = False
+    expires: float = field(default_factory=lambda: monotonic() + CLEANUP_PREVIEW_SECONDS)
+    message_id: int | None = None
+    stop: asyncio.Event = field(default_factory=asyncio.Event)
+
+def cleanup_keyboard(preview, stage="choose"):
+    if stage == "choose":
+        rows = [[InlineKeyboardButton("🚪 اخراج موقت", callback_data=f"cl:{preview.token}:kick")]]
+        if not preview.basic_group:
+            rows.append([InlineKeyboardButton("🚫 مسدودسازی", callback_data=f"cl:{preview.token}:ban")])
+        rows.append([InlineKeyboardButton("لغو", callback_data=f"cl:{preview.token}:cancel")])
+        return InlineKeyboardMarkup(rows)
+    if stage == "confirm":
+        return InlineKeyboardMarkup([
+            [InlineKeyboardButton(f"تأیید {preview.action}", callback_data=f"cl:{preview.token}:confirm")],
+            [InlineKeyboardButton("لغو", callback_data=f"cl:{preview.token}:cancel")]
+        ])
+    if stage == "running":
+        return InlineKeyboardMarkup([[InlineKeyboardButton("⏹ توقف", callback_data=f"cl:{preview.token}:stop")]])
+    return None
+
+async def cleanup_command(update, context):
+    if not update.effective_user:
+        return
+    msg = update.effective_message
+    chat = update.effective_chat
+    if not msg:
+        return
+    if chat and chat.type in ("group", "supergroup"):
+        await msg.reply_text("برای بررسی اعضا، در پیوی ربات دستور /cleanup -100شناسه_گروه را بفرست.")
+        return
+    if not context.args or len(context.args) != 1 or not re.fullmatch(r"-[1-9][0-9]{0,15}", context.args[0]):
+        await msg.reply_text("نمونه: /cleanup -1001234567890")
+        return
+    try:
+        client = await connect_owner_session()
+        target_id = int(context.args[0])
+        entity = await client.get_entity(target_id)
+        if not isinstance(entity, (tl_types.Chat, tl_types.Channel)) or getattr(entity, "migrated_to", None):
+            raise RuntimeError("گروه یا کانال فعال و معتبری انتخاب نشده است.")
+        if isinstance(entity, tl_types.Channel) and getattr(entity, "broadcast", False):
+            raise RuntimeError("این قابلیت برای گروه‌هاست، نه کانال پخش.")
+        if target_id in cleanup_busy:
+            raise RuntimeError("برای این گروه یک بررسی یا عملیات در حال اجراست.")
+                                                                                               
+        actor_member = await context.bot.get_chat_member(target_id, update.effective_user.id)
+        if str(actor_member.status).lower() not in ("creator", "administrator") or (
+            str(actor_member.status).lower() == "administrator" and
+            not getattr(actor_member, "can_restrict_members", False)
+        ):
+            raise RuntimeError("فقط مالک یا ادمین دارای دسترسی مسدودسازی می‌تواند اجرا کند.")
+        me = await client.get_me()
+        owner_permissions = await client.get_permissions(entity, me)
+        if not getattr(owner_permissions, "is_admin", False) or not getattr(owner_permissions, "ban_users", False):
+            raise RuntimeError("اکانت سشن مالک باید در گروه ادمین و دارای دسترسی مسدودسازی باشد.")
+        participants = await client.get_participants(entity)
+        if not participants:
+            raise RuntimeError("تلگرام فهرست اعضا را برنگرداند؛ دسترسی سشن را بررسی کن.")
+        targets = []
+        for user in participants:
+            if user.id in (me.id, context.bot.id):
+                continue
+            role = getattr(user, "participant", None)
+            if isinstance(role, (tl_types.ChannelParticipantCreator, tl_types.ChannelParticipantAdmin,
+                                 tl_types.ChatParticipantCreator, tl_types.ChatParticipantAdmin)):
+                continue
+            targets.append((int(user.id), int(getattr(user, "access_hash", 0) or 0)))
+        if not targets:
+            await msg.reply_text(f"{entity.title}\nعضو واجد شرایطی برای حذف پیدا نشد.")
+            return
+        preview = CleanupPreview(target_id, entity.title, update.effective_user.id, targets,
+                                 basic_group=isinstance(entity, tl_types.Chat))
+        cleanup_busy.add(target_id)
+        cleanup_previews[preview.token] = preview
+        preview_msg = await msg.reply_text(
+            f"گروه: {entity.title} ({target_id})\n"
+            f"اعضای قابل مشاهده: {len(participants)}\n"
+            f"اعضای واجد شرایط: {len(targets)}\n"
+            "مالک و ادمین‌ها حذف نمی‌شوند.\n\n"
+            "نوع عملیات را انتخاب کن. بررسی تا ۵ دقیقه معتبر است.",
+            reply_markup=cleanup_keyboard(preview)
+        )
+        preview.message_id = preview_msg.message_id
+        context.application.create_task(cleanup_expire(preview.token))
+    except Exception as exc:
+        log.exception("Cleanup preview failed")
+        await msg.reply_text(f"⚠️ بررسی انجام نشد: {type(exc).__name__}: {exc}")
+
+async def cleanup_expire(token):
+    await asyncio.sleep(CLEANUP_PREVIEW_SECONDS)
+    preview = cleanup_previews.get(token)
+    if preview and not preview.running:
+        cleanup_previews.pop(token, None)
+        cleanup_busy.discard(preview.chat_id)
+
+async def cleanup_callback(update, context):
+    query = update.callback_query
+    if not query or not query.from_user:
+        return
+    parts = (query.data or "").split(":")
+    if len(parts) != 3 or parts[0] != "cl":
+        return
+    preview = cleanup_previews.get(parts[1])
+    choice = parts[2]
+    if (not preview or query.from_user.id != preview.actor_id or
+        query.message.chat.type != "private" or query.message.message_id != preview.message_id):
+        await query.answer("این بررسی معتبر نیست؛ دوباره /cleanup را اجرا کن.", show_alert=True)
+        return
+    if monotonic() >= preview.expires and not preview.running:
+        cleanup_previews.pop(preview.token, None)
+        cleanup_busy.discard(preview.chat_id)
+        await query.answer("مهلت بررسی تمام شده است.", show_alert=True)
+        return
+    if choice == "cancel":
+        preview.stop.set()
+        cleanup_previews.pop(preview.token, None)
+        cleanup_busy.discard(preview.chat_id)
+        await query.answer("لغو شد.")
+        await query.edit_message_text("عملیات لغو شد؛ هیچ عضوی حذف نشد.")
+        return
+    if choice == "stop" and preview.running:
+        preview.stop.set()
+        await query.answer("پس از درخواست جاری متوقف می‌شود.")
+        return
+    if choice in ("kick", "ban") and not preview.running and preview.action is None:
+        if choice == "ban" and preview.basic_group:
+            await query.answer("مسدودسازی دائمی در گروه پایه پشتیبانی نمی‌شود.", show_alert=True)
+            return
+        preview.action = choice
+        await query.answer()
+        await query.edit_message_text(
+            f"گروه: {preview.chat_title}\n"
+            f"{'اخراج موقت' if choice == 'kick' else 'مسدودسازی'} برای {len(preview.targets)} عضو اجرا شود؟\n"
+            "مالک و ادمین‌ها محفوظ می‌مانند.",
+            reply_markup=cleanup_keyboard(preview, "confirm")
+        )
+        return
+    if choice != "confirm" or not preview.action or preview.running:
+        await query.answer("از دکمه فعلی استفاده کن.")
+        return
+    preview.running = True
+    await query.answer()
+    await query.edit_message_text("⏳ عملیات شروع شد…", reply_markup=cleanup_keyboard(preview, "running"))
+    removed = skipped = failed = 0
+    failure_rows = []
+    try:
+        client = await connect_owner_session()
+        entity = await client.get_entity(preview.chat_id)
+        for user_id, access_hash in preview.targets:
+            if preview.stop.is_set():
+                break
+            try:
+                peer = tl_types.InputPeerUser(user_id, access_hash)
+                if isinstance(entity, tl_types.Chat):
+                    if preview.action == "ban":
+                        skipped += 1
+                        continue
+                    await client(tl_functions.messages.DeleteChatUserRequest(entity.id, peer))
+                else:
+                    try:
+                        result = await client(tl_functions.channels.GetParticipantRequest(entity, peer))
+                        role = result.participant
+                    except tl_errors.UserNotParticipantError:
+                        skipped += 1
+                        continue
+                    if isinstance(role, (tl_types.ChannelParticipantCreator, tl_types.ChannelParticipantAdmin)):
+                        skipped += 1
+                        continue
+                    until = datetime.now(UTC) + timedelta(seconds=CLEANUP_KICK_SECONDS) if preview.action == "kick" else None
+                    rights = tl_types.ChatBannedRights(until_date=until, view_messages=True)
+                    await client(tl_functions.channels.EditBannedRequest(entity, peer, rights))
+                removed += 1
+            except tl_errors.FloodWaitError as exc:
+                await query.edit_message_text(
+                    f"⏳ محدودیت تلگرام؛ عملیات متوقف شد.\nحذف‌شده: {removed} | ردشده: {skipped}\nانتظار لازم: {exc.seconds} ثانیه"
+                )
+                return
+            except Exception as exc:
+                failed += 1
+                failure_rows.append(f"{user_id}\t{type(exc).__name__}")
+            if (removed + skipped + failed) % 10 == 0:
+                try:
+                    await query.edit_message_text(
+                        f"در حال اجرا…\nحذف‌شده: {removed}\nردشده: {skipped}\nخطا: {failed}",
+                        reply_markup=cleanup_keyboard(preview, "running")
+                    )
+                except Exception:
+                    pass
+            await asyncio.sleep(1)
+        status = "⏹ متوقف شد." if preview.stop.is_set() else "✅ پایان عملیات."
+        await query.edit_message_text(
+            f"{status}\nگروه: {preview.chat_title}\n"
+            f"حذف‌شده: {removed}\nردشده: {skipped}\nخطا: {failed}"
+        )
+        if failure_rows:
+            data = ("user_id\terror\n" + "\n".join(failure_rows)).encode()
+            from io import BytesIO
+            file = BytesIO(data); file.name = "cleanup_failures.tsv"
+            await context.bot.send_document(chat_id=preview.actor_id, document=file,
+                                            caption="فهرست خطاهای عملیات پاک‌سازی")
+    except Exception:
+        log.exception("Cleanup operation interrupted")
+        try:
+            await query.edit_message_text(
+                f"⚠️ عملیات متوقف شد؛ ممکن است بخشی از اعضا حذف شده باشند.\n"
+                f"حذف‌شده: {removed} | ردشده: {skipped} | خطا: {failed}"
+            )
+        except Exception:
+            pass
+    finally:
+        cleanup_previews.pop(preview.token, None)
+        cleanup_busy.discard(preview.chat_id)
+
+
+                                                               
+from zoneinfo import ZoneInfo
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.ext import CommandHandler, CallbackQueryHandler
+
+TEHRAN = ZoneInfo("Asia/Tehran")
+UPLOAD_INTERVAL_SECONDS = 30
+UPLOAD_DAILY_LIMIT = 20
+uploader_task = None
+uploader_wakeup = None
+
+async def uploader_init_db():
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.executescript("""
+        CREATE TABLE IF NOT EXISTS uploader_config(
+            id INTEGER PRIMARY KEY CHECK(id=1),
+            target_id INTEGER,
+            start_time TEXT,
+            enabled INTEGER NOT NULL DEFAULT 0
+        );
+        INSERT OR IGNORE INTO uploader_config(id,enabled) VALUES(1,0);
+        CREATE TABLE IF NOT EXISTS uploader_media(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            media_type TEXT NOT NULL,
+            file_id TEXT NOT NULL,
+            caption TEXT NOT NULL DEFAULT ''
+        );
+        CREATE TABLE IF NOT EXISTS uploader_daily(
+            day TEXT PRIMARY KEY,
+            sent INTEGER NOT NULL DEFAULT 0
+        );
+        """)
+        await db.commit()
+
+async def uploader_config():
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("SELECT target_id,start_time,enabled FROM uploader_config WHERE id=1")
+        row = await cur.fetchone()
+    return row or (None, None, 0)
+
+def uploader_keyboard():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("روشن کردن زمان‌بندی", callback_data="up_on"),
+         InlineKeyboardButton("خاموش کردن", callback_data="up_off")],
+        [InlineKeyboardButton("وضعیت", callback_data="up_status")]
+    ])
+
+async def uploader_status_text():
+    target, start_time, enabled = await uploader_config()
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("SELECT COUNT(*) FROM uploader_media")
+        count = int((await cur.fetchone())[0])
+        today = datetime.now(TEHRAN).date().isoformat()
+        cur = await db.execute("SELECT sent FROM uploader_daily WHERE day=?", (today,))
+        row = await cur.fetchone()
+    sent = int(row[0]) if row else 0
+    return (f"وضعیت: {'روشن' if enabled else 'خاموش'}\\n"
+            f"گروه مقصد: {target or 'تنظیم نشده'}\\n"
+            f"ساعت شروع: {start_time or 'تنظیم نشده'} (وقت ایران)\\n"
+            f"رسانه‌های صف: {count}\\n"
+            f"ارسال امروز: {sent}/{UPLOAD_DAILY_LIMIT}\\n"
+            f"فاصلهٔ ارسال: حداقل {UPLOAD_INTERVAL_SECONDS} ثانیه")
+
+async def uploader_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await owner_only(update):
+        return
+    msg = update.effective_message
+    await uploader_init_db()
+    args = context.args
+    cmd = (msg.text or "").split()[0].lower()
+    if cmd == "/uploader":
+        await msg.reply_text(
+            "آپلودر زمان‌بندی‌شده\\n"
+            "تنظیم مقصد: /uploadtarget -1001234567890\\n"
+            "تنظیم ساعت ایران: /uploadtime 21:30\\n"
+            "افزودن رسانه: عکس/ویدئو/GIF/استیکر را همین‌جا در پیوی بفرست\\n"
+            "برای کنترل از دکمه‌های زیر استفاده کن.",
+            reply_markup=uploader_keyboard())
+    elif cmd == "/uploadtarget":
+        if len(args) != 1:
+            await msg.reply_text("نمونه: /uploadtarget -1001234567890"); return
+        try:
+            target = int(args[0])
+        except ValueError:
+            await msg.reply_text("آیدی گروه باید عددی باشد."); return
+        async with aiosqlite.connect(DB_PATH) as db:
+            await db.execute("UPDATE uploader_config SET target_id=? WHERE id=1", (target,))
+            await db.commit()
+        await msg.reply_text(f"آیدی مقصد ثبت شد: {target}")
+    elif cmd == "/uploadtime":
+        if len(args) != 1 or not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", args[0]):
+            await msg.reply_text("ساعت را به شکل HH:MM وارد کن؛ مثلاً /uploadtime 21:30"); return
+        async with aiosqlite.connect(DB_PATH) as db:
+            await db.execute("UPDATE uploader_config SET start_time=? WHERE id=1", (args[0],))
+            await db.commit()
+        await msg.reply_text(f"زمان شروع روی {args[0]} به وقت ایران تنظیم شد.")
+    elif cmd == "/uploadclear":
+        async with aiosqlite.connect(DB_PATH) as db:
+            await db.execute("DELETE FROM uploader_media")
+            await db.commit()
+        await msg.reply_text("صف رسانه‌ها پاک شد.")
+    elif cmd == "/uploadstatus":
+        await msg.reply_text(await uploader_status_text(), reply_markup=uploader_keyboard())
+
+async def uploader_private_media(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await owner_only(update):
+        return
+    msg = update.effective_message
+    if not msg or not msg.chat or msg.chat.type != "private":
+        return
+    media_type, file_id = None, None
+    if msg.photo:
+        media_type, file_id = "photo", msg.photo[-1].file_id
+    elif msg.video:
+        media_type, file_id = "video", msg.video.file_id
+    elif msg.animation:
+        media_type, file_id = "animation", msg.animation.file_id
+    elif msg.sticker:
+        media_type, file_id = "sticker", msg.sticker.file_id
+    elif msg.document:
+        media_type, file_id = "document", msg.document.file_id
+    if not file_id:
+        return
+    await uploader_init_db()
+    caption = msg.caption or ""
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("INSERT INTO uploader_media(media_type,file_id,caption) VALUES(?,?,?)",
+                         (media_type, file_id, caption))
+        await db.commit()
+        cur = await db.execute("SELECT COUNT(*) FROM uploader_media")
+        count = int((await cur.fetchone())[0])
+    await msg.reply_text(f"به صف اضافه شد ({media_type}). تعداد رسانه‌ها: {count}")
+
+async def uploader_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if not query or not query.from_user or query.from_user.id != OWNER_ID:
+        if query: await query.answer("دسترسی ندارید.", show_alert=True)
+        return
+    await uploader_init_db()
+    if query.data == "up_on":
+        target, start_time, _ = await uploader_config()
+        if not target or not start_time:
+            await query.answer("اول گروه مقصد و ساعت را تنظیم کن.", show_alert=True); return
+        async with aiosqlite.connect(DB_PATH) as db:
+            await db.execute("UPDATE uploader_config SET enabled=1 WHERE id=1")
+            await db.commit()
+        await query.answer("زمان‌بندی روشن شد.")
+    elif query.data == "up_off":
+        async with aiosqlite.connect(DB_PATH) as db:
+            await db.execute("UPDATE uploader_config SET enabled=0 WHERE id=1")
+            await db.commit()
+        await query.answer("آپلودر خاموش شد.")
+    else:
+        await query.answer()
+    await query.edit_message_text(await uploader_status_text(), reply_markup=uploader_keyboard())
+
+async def uploader_loop(app):
+    await uploader_init_db()
+    while True:
+        try:
+            target, start_time, enabled = await uploader_config()
+            if not enabled or not target or not start_time:
+                await asyncio.sleep(5); continue
+            now = datetime.now(TEHRAN)
+            hh, mm = map(int, start_time.split(":"))
+            scheduled = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+            if now < scheduled:
+                await asyncio.sleep(min((scheduled-now).total_seconds(), 30)); continue
+            day = now.date().isoformat()
+            async with aiosqlite.connect(DB_PATH) as db:
+                cur = await db.execute("SELECT sent FROM uploader_daily WHERE day=?", (day,))
+                row = await cur.fetchone()
+                sent_today = int(row[0]) if row else 0
+                cur = await db.execute("SELECT id,media_type,file_id,caption FROM uploader_media ORDER BY id")
+                media = await cur.fetchall()
+            if sent_today >= UPLOAD_DAILY_LIMIT or not media:
+                await asyncio.sleep(30); continue
+            for item_id, media_type, file_id, caption in media:
+                target, start_time, enabled = await uploader_config()
+                if not enabled: break
+                async with aiosqlite.connect(DB_PATH) as db:
+                    cur = await db.execute("SELECT sent FROM uploader_daily WHERE day=?", (day,))
+                    row = await cur.fetchone()
+                    sent_today = int(row[0]) if row else 0
+                if sent_today >= UPLOAD_DAILY_LIMIT: break
+                try:
+                    if media_type == "photo":
+                        await app.bot.send_photo(target, file_id, caption=caption or None)
+                    elif media_type == "video":
+                        await app.bot.send_video(target, file_id, caption=caption or None)
+                    elif media_type == "animation":
+                        await app.bot.send_animation(target, file_id, caption=caption or None)
+                    elif media_type == "sticker":
+                        await app.bot.send_sticker(target, file_id)
+                    else:
+                        await app.bot.send_document(target, file_id, caption=caption or None)
+                    async with aiosqlite.connect(DB_PATH) as db:
+                        await db.execute("""INSERT INTO uploader_daily(day,sent) VALUES(?,1)
+                            ON CONFLICT(day) DO UPDATE SET sent=sent+1""", (day,))
+                        await db.commit()
+                except Exception as exc:
+                                                                             
+                    log.warning("Uploader send paused: %s", type(exc).__name__)
+                    await asyncio.sleep(60)
+                    break
+                await asyncio.sleep(UPLOAD_INTERVAL_SECONDS)
+            await asyncio.sleep(5)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("Uploader loop error")
+            await asyncio.sleep(10)
+
+async def uploader_startup(app):
+    await uploader_init_db()
+    app.create_task(uploader_loop(app), name="scheduled-media-uploader")
+
+
+async def owner_admin_commands(update, context, message):
+    if not await owner_only(update):
+        return
+    text = (message.text or "").strip().split()
+    command = text[0].lower() if text else ""
+    chat = update.effective_chat
+    if command == "!guardadmin" and chat and chat.type in ("group", "supergroup") and len(text) == 2:
+        try:
+            admin_id = int(text[1])
+            await ensure_group(chat.id)
+            async with aiosqlite.connect(DB_PATH) as db:
+                await db.execute("INSERT OR IGNORE INTO selected_admins VALUES(?,?)", (chat.id, admin_id))
+                await db.commit()
+            await message.reply_text(f"✅ ادمین {admin_id} تحت حفاظت ضدتبر قرار گرفت.")
+        except ValueError:
+            await message.reply_text("شناسهٔ عددی کاربر را وارد کن.")
+    elif command == "!unguardadmin" and chat and chat.type in ("group", "supergroup") and len(text) == 2:
+        try:
+            admin_id = int(text[1])
+            async with aiosqlite.connect(DB_PATH) as db:
+                await db.execute("DELETE FROM selected_admins WHERE group_id=? AND admin_id=?", (chat.id, admin_id))
+                await db.commit()
+            await message.reply_text(f"✅ ادمین {admin_id} از حفاظت خارج شد.")
+        except ValueError:
+            await message.reply_text("شناسهٔ عددی کاربر را وارد کن.")
+    elif command == "!guardstatus" and chat and chat.type in ("group", "supergroup"):
+        async with aiosqlite.connect(DB_PATH) as db:
+            cur = await db.execute("SELECT admin_id FROM selected_admins WHERE group_id=? ORDER BY admin_id", (chat.id,))
+            rows = await cur.fetchall()
+        await message.reply_text("ادمین‌های تحت حفاظت:\n" + ("\n".join(str(r[0]) for r in rows) if rows else "هیچ‌کدام"))
+
+def command_panel_keyboard():
+    groups = [
+        ("مدیریت ضدالصاق و ادیت", [
+            ("فعال‌سازی ضدالصاق", "install_elsag_gir!"),
+            ("غیرفعال‌سازی ضدالصاق", "delete_elsag_gir!"),
+            ("فعال‌سازی قفل ادیت", "install_edit_lock!"),
+            ("غیرفعال‌سازی قفل ادیت", "delete_edit_lock!"),
+        ]),
+        ("حفاظت از ادمین‌ها", [
+            ("حفاظت از ادمین (شناسه را اضافه کن)", "!guardadmin "),
+            ("لغو حفاظت (شناسه را اضافه کن)", "!unguardadmin "),
+            ("وضعیت حفاظت ادمین‌ها", "!guardstatus"),
+        ]),
+        ("آپلودر زمان‌بندی‌شده", [
+            ("پنل آپلودر", "/uploader"),
+            ("تنظیم گروه مقصد", "/uploadtarget "),
+            ("تنظیم ساعت ارسال", "/uploadtime HH:MM"),
+            ("پاک‌کردن صف رسانه‌ها", "/uploadclear"),
+            ("وضعیت آپلودر", "/uploadstatus"),
+        ]),
+        ("پاک‌سازی گروه", [
+            ("پاک‌سازی اعضا (شناسه گروه را اضافه کن)", "/cleanup "),
+        ]),
+    ]
+    rows = []
+    for heading, items in groups:
+        rows.append([InlineKeyboardButton(f"━━ {heading} ━━", callback_data="panel:section")])
+        row = []
+        for label, command in items:
+            row.append(InlineKeyboardButton(label, copy_text=CopyTextButton(text=command)))
+            if len(row) == 2:
+                rows.append(row)
+                row = []
+        if row:
+            rows.append(row)
+    return InlineKeyboardMarkup(rows)
+
+async def command_panel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await owner_only(update):
+        return
+    msg = update.effective_message
+    if msg:
+        await msg.reply_text(
+            "پنل شیشه‌ای دستورات\nبرای کپی دستور، دکمه‌اش را بزن.\n"
+            "در دستورهایی که شناسه یا ساعت می‌خواهند، مقدار را بعد از کپی کامل کن.\n"
+            "دستورات گروهی را داخل همان گروه اجرا کن؛ دستورات آپلودر و پاک‌سازی را در پیوی ربات اجرا کن.",
+            reply_markup=command_panel_keyboard()
+        )
+
+async def command_panel_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if query:
+        await query.answer()
+
+async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    message = update.effective_message
+    chat = update.effective_chat
+    if not message or not chat:
+        return
+    if chat.type in ("group", "supergroup"):
+        if await install_command(update, context, message):
+            return
+        await owner_admin_commands(update, context, message)
+        settings = await group_settings(chat.id)
+        if settings["duplicate"] and update.effective_user:
+            await duplicate_guard(update, context, message, chat.id)
+
+async def on_startup(app):
+    await init_db()
+    await uploader_startup(app)
+    try:
+        client = await connect_owner_session()
+        async with aiosqlite.connect(DB_PATH) as db:
+            cur = await db.execute("SELECT group_id FROM group_settings WHERE edit_lock_enabled=1")
+            groups = [int(row[0]) for row in await cur.fetchall()]
+        for group_id in groups:
+            try:
+                await start_edit_watcher(group_id)
+            except Exception:
+                log.exception("Could not start edit watcher for %s", group_id)
+    except Exception as exc:
+        log.warning("Owner session unavailable at startup: %s", exc)
+
+def main():
+    if not BOT_TOKEN:
+        raise SystemExit("BOT_TOKEN environment variable is required.")
+    app = Application.builder().token(BOT_TOKEN).post_init(on_startup).build()
+    app.add_handler(CommandHandler(["start", "panel", "commands", "help"], command_panel))
+    app.add_handler(CallbackQueryHandler(command_panel_callback, pattern=r"^panel:"))
+    app.add_handler(MessageHandler(filters.ALL & filters.ChatType.GROUPS, message_handler))
+    app.add_handler(CommandHandler(["uploader", "uploadtarget", "uploadtime", "uploadclear", "uploadstatus"], uploader_command))
+    app.add_handler(CommandHandler("cleanup", cleanup_command))
+    app.add_handler(CallbackQueryHandler(cleanup_callback, pattern=r"^cl:"))
+    app.add_handler(CallbackQueryHandler(uploader_callback, pattern=r"^up_(?:on|off|status)$"))
+    app.add_handler(MessageHandler(filters.ChatType.PRIVATE & (filters.PHOTO | filters.VIDEO | filters.ANIMATION | filters.Sticker.ALL | filters.Document.ALL), uploader_private_media))
+    app.add_handler(ChatMemberHandler(admin_ban_guard, ChatMemberHandler.CHAT_MEMBER))
+    app.run_polling(allowed_updates=Update.ALL_TYPES)
+
+if __name__ == "__main__":
+    main()
