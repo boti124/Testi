@@ -48,7 +48,7 @@ async def init_db():
             duplicate_enabled INTEGER NOT NULL DEFAULT 0,
             edit_lock_enabled INTEGER NOT NULL DEFAULT 0,
             auto_demote_enabled INTEGER NOT NULL DEFAULT 1,
-            ban_limit INTEGER NOT NULL DEFAULT 10
+            ban_limit INTEGER NOT NULL DEFAULT 5
         );
         CREATE TABLE IF NOT EXISTS duplicate_alerts(
             group_id INTEGER NOT NULL,
@@ -85,6 +85,7 @@ async def init_db():
             PRIMARY KEY(group_id,admin_id)
         );
         """)
+        await db.execute("UPDATE group_settings SET ban_limit=5")
         await db.commit()
 
 async def ensure_group(group_id):
@@ -337,7 +338,7 @@ async def install_command(update, context, message):
         task = watcher_tasks.pop(chat.id, None)
         if task:
             task.cancel()
-    await message.reply_text("✅ قابلیت فعال شد." if enabled else "✅ قابلیت غیرفعال شد.")
+    await message.reply_text(" قابلیت فعال شد." if enabled else " قابلیت غیرفعال شد.")
     return True
 
 async def admin_ban_guard(update, context):
@@ -380,7 +381,7 @@ async def admin_ban_guard(update, context):
         cur = await db.execute("SELECT 1 FROM demotion_claims WHERE group_id=? AND admin_id=?", (chat.id, actor.id))
         already = await cur.fetchone()
         await db.commit()
-    if count <= 10 or already:
+    if count <= settings["limit"] or already:
         return
     async with aiosqlite.connect(DB_PATH) as db:
         cur = await db.execute("INSERT OR IGNORE INTO demotion_claims(group_id,admin_id,reason) VALUES(?,?,?)",
@@ -391,7 +392,10 @@ async def admin_ban_guard(update, context):
     try:
         bot_member = await context.bot.get_chat_member(chat.id, context.bot.id)
         if str(bot_member.status).lower() != "administrator" or not getattr(bot_member, "can_promote_members", False):
-            await send_owner(context, f"⚠️ سقف بن رد شد ولی مین‌بات دسترسی can_promote_members ندارد. گروه {chat.id}، ادمین {actor.id}، تعداد {count}")
+            async with aiosqlite.connect(DB_PATH) as db:
+                await db.execute("DELETE FROM demotion_claims WHERE group_id=? AND admin_id=?", (chat.id, actor.id))
+                await db.commit()
+            await send_owner(context, f"سقف بن رد شد ولی مین‌بات دسترسی can_promote_members ندارد. گروه {chat.id}، ادمین {actor.id}، تعداد {count}")
             return
         await context.bot.promote_chat_member(chat.id, actor.id, **{
             "can_change_info": False, "can_delete_messages": False, "can_invite_users": False,
@@ -399,14 +403,17 @@ async def admin_ban_guard(update, context):
             "can_manage_chat": False, "can_manage_video_chats": False, "can_post_messages": False,
             "can_edit_messages": False, "can_manage_topics": False
         })
-        reason = f"بیش از ۱۰ بن در ۲۴ ساعت؛ دسترسی ادمینی برداشته شد. تعداد: {count}"
+        reason = f"بیش از {settings['limit']} بن در ۲۴ ساعت؛ دسترسی ادمینی برداشته شد. تعداد: {count}"
         async with aiosqlite.connect(DB_PATH) as db:
             await db.execute("UPDATE demotion_claims SET reason=? WHERE group_id=? AND admin_id=?", (reason, chat.id, actor.id))
             await db.commit()
-        await send_owner(context, f"🛡 ضدتبر اجرا شد\nگروه: {chat.title} ({chat.id})\nادمین: {actor.id}\nبن در ۲۴ ساعت: {count}\nدسترسی ادمینی برداشته شد.")
+        await send_owner(context, f" ضدتبر اجرا شد\nگروه: {chat.title} ({chat.id})\nادمین: {actor.id}\nبن در ۲۴ ساعت: {count}\nدسترسی ادمینی برداشته شد.")
     except Exception as exc:
+        async with aiosqlite.connect(DB_PATH) as db:
+            await db.execute("DELETE FROM demotion_claims WHERE group_id=? AND admin_id=?", (chat.id, actor.id))
+            await db.commit()
         log.exception("Admin demotion failed")
-        await send_owner(context, f"⚠️ ضدتبر نتوانست ادمین {actor.id} را در گروه {chat.id} تنزل دهد: {type(exc).__name__}: {exc}")
+        await send_owner(context, f"ضدتبر نتوانست ادمین {actor.id} را در گروه {chat.id} تنزل دهد: {type(exc).__name__}: {exc}")
 
 
 
@@ -414,6 +421,8 @@ async def admin_ban_guard(update, context):
                                                                                 
 CLEANUP_PREVIEW_SECONDS = 300
 CLEANUP_KICK_SECONDS = 120
+CLEANUP_BAN_INTERVAL_SECONDS = 0.1
+CLEANUP_KICK_INTERVAL_SECONDS = 1.0
 cleanup_previews = {}
 cleanup_busy = set()
 
@@ -436,14 +445,14 @@ def cleanup_keyboard(preview, stage="choose"):
     if stage == "choose":
         rows = []
         if not preview.basic_group:
-            rows.append([InlineKeyboardButton("🚫 مسدودسازی دائمی اعضای عادی", callback_data=f"cl:{preview.token}:ban")])
-        rows.append([InlineKeyboardButton("🚪 اخراج موقت", callback_data=f"cl:{preview.token}:kick")])
+            rows.append([InlineKeyboardButton(" مسدودسازی دائمی اعضای عادی", callback_data=f"cl:{preview.token}:ban")])
+        rows.append([InlineKeyboardButton(" اخراج موقت", callback_data=f"cl:{preview.token}:kick")])
         rows.append([InlineKeyboardButton("لغو", callback_data=f"cl:{preview.token}:cancel")])
         return InlineKeyboardMarkup(rows)
     if stage == "mode":
         return InlineKeyboardMarkup([
-            [InlineKeyboardButton("👤 فقط سشن اصلی (مستقل)", callback_data=f"cl:{preview.token}:single")],
-            [InlineKeyboardButton("👥 تقسیم ثابت بین همه سشن‌ها", callback_data=f"cl:{preview.token}:shared")],
+            [InlineKeyboardButton(" فقط سشن اصلی (مستقل)", callback_data=f"cl:{preview.token}:single")],
+            [InlineKeyboardButton(" تقسیم ثابت بین همه سشن‌ها", callback_data=f"cl:{preview.token}:shared")],
             [InlineKeyboardButton("لغو", callback_data=f"cl:{preview.token}:cancel")]
         ])
     if stage == "confirm":
@@ -454,7 +463,7 @@ def cleanup_keyboard(preview, stage="choose"):
             [InlineKeyboardButton("لغو", callback_data=f"cl:{preview.token}:cancel")]
         ])
     if stage == "running":
-        return InlineKeyboardMarkup([[InlineKeyboardButton("⏹ توقف", callback_data=f"cl:{preview.token}:stop")]])
+        return InlineKeyboardMarkup([[InlineKeyboardButton(" توقف", callback_data=f"cl:{preview.token}:stop")]])
     return None
 
 async def cleanup_command(update, context, group_id_arg=None):
@@ -468,7 +477,7 @@ async def cleanup_command(update, context, group_id_arg=None):
     # are executed by the owner's Telethon user session. The bot need not be
     # a member/admin of the target group.
     if update.effective_user.id != OWNER_ID:
-        await msg.reply_text("⛔ فقط مالک ربات می‌تواند پاک‌سازی را اجرا کند.")
+        await msg.reply_text(" فقط مالک ربات می‌تواند پاک‌سازی را اجرا کند.")
         return
     if not chat or chat.type != "private":
         await msg.reply_text("برای اجرای پاک‌سازی، در پیوی ربات شناسه گروه را وارد کن.")
@@ -526,7 +535,7 @@ async def cleanup_command(update, context, group_id_arg=None):
         context.application.create_task(cleanup_expire(preview.token))
     except Exception as exc:
         log.exception("Cleanup preview failed")
-        await msg.reply_text(f"⚠️ بررسی انجام نشد: {type(exc).__name__}: {exc}")
+        await msg.reply_text(f" بررسی انجام نشد: {type(exc).__name__}: {exc}")
 
 async def cleanup_expire(token):
     await asyncio.sleep(CLEANUP_PREVIEW_SECONDS)
@@ -599,7 +608,7 @@ async def cleanup_callback(update, context):
         return
     preview.running = True
     await query.answer()
-    await query.edit_message_text("⏳ عملیات شروع شد…", reply_markup=cleanup_keyboard(preview, "running"))
+    await query.edit_message_text(" عملیات شروع شد…", reply_markup=cleanup_keyboard(preview, "running"))
     totals = {"removed": 0, "skipped": 0, "failed": 0}
     failure_rows = []
     worker_rows = []
@@ -642,6 +651,21 @@ async def cleanup_callback(update, context):
                         "assigned": len(shards[i]), "removed": 0, "skipped": 0,
                         "failed": 0, "status": "در حال بررسی"}
                        for i, (_, _, me) in enumerate(unique)]
+        cleanup_rate_lock = asyncio.Lock()
+        last_cleanup_action_at = 0.0
+        cleanup_action_interval = (CLEANUP_BAN_INTERVAL_SECONDS if preview.action == "ban"
+                                   else CLEANUP_KICK_INTERVAL_SECONDS)
+
+        async def perform_cleanup_action(action_call):
+            nonlocal last_cleanup_action_at
+            async with cleanup_rate_lock:
+                wait = cleanup_action_interval - (monotonic() - last_cleanup_action_at)
+                if wait > 0:
+                    await asyncio.sleep(wait)
+                try:
+                    return await action_call()
+                finally:
+                    last_cleanup_action_at = monotonic()
 
         async def run_account(index, client, me, targets):
             row = worker_rows[index]
@@ -679,7 +703,7 @@ async def cleanup_callback(update, context):
                             if preview.action == "ban":
                                 row["skipped"] += 1
                                 continue
-                            await client(tl_functions.messages.DeleteChatUserRequest(entity.id, peer))
+                            await perform_cleanup_action(lambda: client(tl_functions.messages.DeleteChatUserRequest(entity.id, peer)))
                         else:
                             try:
                                 result = await client(tl_functions.channels.GetParticipantRequest(entity, peer))
@@ -692,7 +716,7 @@ async def cleanup_callback(update, context):
                                 continue
                             until = datetime.now(UTC) + timedelta(seconds=CLEANUP_KICK_SECONDS) if preview.action == "kick" else None
                             rights = tl_types.ChatBannedRights(until_date=until, view_messages=True)
-                            await client(tl_functions.channels.EditBannedRequest(entity, peer, rights))
+                            await perform_cleanup_action(lambda: client(tl_functions.channels.EditBannedRequest(entity, peer, rights)))
                         row["removed"] += 1
                     except tl_errors.FloodWaitError as exc:
                         row["status"] = f"FloodWait؛ توقف همین حساب برای {exc.seconds} ثانیه"
@@ -702,7 +726,6 @@ async def cleanup_callback(update, context):
                         row["failed"] += 1
                         async with progress_lock:
                             failure_rows.append(f"{me.id}\t{user_id}\t{type(exc).__name__}")
-                    await asyncio.sleep(1)
                 if row["status"] == "در حال بررسی":
                     row["status"] = "سهم تخصیص‌یافته تمام شد"
             except Exception as exc:
@@ -721,12 +744,11 @@ async def cleanup_callback(update, context):
             f"• {r['name']} ({r['account']}): سهم {r['assigned']} | انجام {r['removed']} | رد {r['skipped']} | خطا {r['failed']} | {r['status']}"
             for r in worker_rows
         )
-        status = "⏹ متوقف شد." if preview.stop.is_set() else "✅ پردازش سهم‌های تخصیص‌یافته پایان یافت."
+        status = " متوقف شد." if preview.stop.is_set() else " پردازش سهم‌های تخصیص‌یافته پایان یافت."
         await query.edit_message_text(
             f"{status}\nگروه: {preview.chat_title}\n"
             f"انجام‌شده: {totals['removed']}\nردشده: {totals['skipped']}\nخطا: {totals['failed']}\n\n"
-            f"گزارش سشن‌ها:\n{details}\n\n"
-            "سهمی که به‌علت FloodWait ناتمام مانده، به سشن دیگری منتقل نشده است. برای ادامه آن حساب باید پس از پایان انتظار، عملیات باقی‌مانده دوباره زمان‌بندی شود."
+            f"گزارش سشن‌ها:\n{details}"
         )
         if failure_rows:
             data = ("account_id\tuser_id\terror\n" + "\n".join(failure_rows)).encode()
@@ -738,7 +760,7 @@ async def cleanup_callback(update, context):
         log.exception("Cleanup operation interrupted")
         try:
             await query.edit_message_text(
-                f"⚠️ عملیات کامل نشد: {type(exc).__name__}: {exc}\n"
+                f" عملیات کامل نشد: {type(exc).__name__}: {exc}\n"
                 f"انجام‌شده: {totals['removed']} | ردشده: {totals['skipped']} | خطا: {totals['failed']}"
             )
         except Exception:
@@ -754,8 +776,7 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import CommandHandler, CallbackQueryHandler
 
 TEHRAN = ZoneInfo("Asia/Tehran")
-UPLOAD_INTERVAL_SECONDS = 30
-UPLOAD_DAILY_LIMIT = 20
+UPLOAD_INTERVAL_SECONDS = 1
 uploader_task = None
 uploader_wakeup = None
 
@@ -808,7 +829,7 @@ async def uploader_status_text():
             f"گروه مقصد: {target or 'تنظیم نشده'}\\n"
             f"ساعت شروع: {start_time or 'تنظیم نشده'} (وقت ایران)\\n"
             f"رسانه‌های صف: {count}\\n"
-            f"ارسال امروز: {sent}/{UPLOAD_DAILY_LIMIT}\\n"
+            f"ارسال امروز: {sent}\\n"
             f"فاصلهٔ ارسال: حداقل {UPLOAD_INTERVAL_SECONDS} ثانیه")
 
 async def uploader_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -875,7 +896,7 @@ async def handle_panel_media(update: Update, context: ContextTypes.DEFAULT_TYPE)
                 os.replace(SESSION_PATH, SESSION_PATH + ".bak")
             os.replace(temp_path, SESSION_PATH)
             context.user_data.pop("panel_pending", None)
-            await msg.reply_text("✅ فایل سشن دریافت شد. اکنون پاک‌سازی را از پنل اجرا کن؛ مالکیت و اعتبار سشن هنگام اتصال بررسی می‌شود.", reply_markup=main_panel_keyboard())
+            await msg.reply_text(" فایل سشن دریافت شد. اکنون پاک‌سازی را از پنل اجرا کن؛ مالکیت و اعتبار سشن هنگام اتصال بررسی می‌شود.", reply_markup=main_panel_keyboard())
         except Exception:
             if os.path.exists(temp_path): os.remove(temp_path)
             raise
@@ -902,7 +923,7 @@ async def handle_panel_media(update: Update, context: ContextTypes.DEFAULT_TYPE)
         context.user_data.pop("panel_pending", None)
         context.user_data.pop("direct_media_target", None)
         context.user_data.pop("direct_media_type", None)
-        await msg.reply_text("✅ رسانه مستقیماً به گروه ارسال شد.", reply_markup=main_panel_keyboard())
+        await msg.reply_text(" رسانه مستقیماً به گروه ارسال شد.", reply_markup=main_panel_keyboard())
     except Exception as exc:
         await msg.reply_text(f"ارسال انجام نشد: {type(exc).__name__}: {exc}")
 
@@ -974,21 +995,13 @@ async def uploader_loop(app):
                 await asyncio.sleep(min((scheduled-now).total_seconds(), 30)); continue
             day = now.date().isoformat()
             async with aiosqlite.connect(DB_PATH) as db:
-                cur = await db.execute("SELECT sent FROM uploader_daily WHERE day=?", (day,))
-                row = await cur.fetchone()
-                sent_today = int(row[0]) if row else 0
                 cur = await db.execute("SELECT id,media_type,file_id,caption FROM uploader_media ORDER BY id")
                 media = await cur.fetchall()
-            if sent_today >= UPLOAD_DAILY_LIMIT or not media:
-                await asyncio.sleep(30); continue
+            if not media:
+                await asyncio.sleep(5); continue
             for item_id, media_type, file_id, caption in media:
                 target, start_time, enabled = await uploader_config()
                 if not enabled: break
-                async with aiosqlite.connect(DB_PATH) as db:
-                    cur = await db.execute("SELECT sent FROM uploader_daily WHERE day=?", (day,))
-                    row = await cur.fetchone()
-                    sent_today = int(row[0]) if row else 0
-                if sent_today >= UPLOAD_DAILY_LIMIT: break
                 try:
                     if media_type == "photo":
                         await app.bot.send_photo(target, file_id, caption=caption or None)
@@ -1010,7 +1023,6 @@ async def uploader_loop(app):
                     await asyncio.sleep(60)
                     break
                 await asyncio.sleep(UPLOAD_INTERVAL_SECONDS)
-            await asyncio.sleep(5)
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -1022,6 +1034,28 @@ async def uploader_startup(app):
     app.create_task(uploader_loop(app), name="scheduled-media-uploader")
 
 
+async def promote_guarded_admin(context, group_id, admin_id):
+    await ensure_group(group_id)
+    bot_member = await context.bot.get_chat_member(group_id, context.bot.id)
+    if str(bot_member.status).lower() != "administrator" or not getattr(bot_member, "can_promote_members", False):
+        raise RuntimeError("ربات باید در گروه ادمین و دارای دسترسی ارتقای اعضا باشد.")
+    target_member = await context.bot.get_chat_member(group_id, admin_id)
+    if str(target_member.status).lower() in ("left", "kicked"):
+        raise RuntimeError("کاربر باید ابتدا عضو گروه باشد.")
+    promoted = await context.bot.promote_chat_member(
+        group_id, admin_id,
+        can_change_info=True, can_delete_messages=True, can_invite_users=True,
+        can_restrict_members=True, can_pin_messages=True, can_promote_members=True,
+        can_manage_chat=True, can_manage_video_chats=True, can_post_messages=False,
+        can_edit_messages=False, can_manage_topics=True
+    )
+    if not promoted:
+        raise RuntimeError("تلگرام ارتقای ادمین را تأیید نکرد.")
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("INSERT OR IGNORE INTO selected_admins VALUES(?,?)", (group_id, admin_id))
+        await db.commit()
+
+
 async def owner_admin_commands(update, context, message):
     if not await owner_only(update):
         return
@@ -1031,11 +1065,8 @@ async def owner_admin_commands(update, context, message):
     if command == "!guardadmin" and chat and chat.type in ("group", "supergroup") and len(text) == 2:
         try:
             admin_id = int(text[1])
-            await ensure_group(chat.id)
-            async with aiosqlite.connect(DB_PATH) as db:
-                await db.execute("INSERT OR IGNORE INTO selected_admins VALUES(?,?)", (chat.id, admin_id))
-                await db.commit()
-            await message.reply_text(f"✅ ادمین {admin_id} تحت حفاظت ضدتبر قرار گرفت.")
+            await promote_guarded_admin(context, chat.id, admin_id)
+            await message.reply_text(f"ادمین {admin_id} ارتقا یافت و تحت حفاظت ضدتبر قرار گرفت.")
         except ValueError:
             await message.reply_text("شناسهٔ عددی کاربر را وارد کن.")
     elif command == "!unguardadmin" and chat and chat.type in ("group", "supergroup") and len(text) == 2:
@@ -1044,7 +1075,7 @@ async def owner_admin_commands(update, context, message):
             async with aiosqlite.connect(DB_PATH) as db:
                 await db.execute("DELETE FROM selected_admins WHERE group_id=? AND admin_id=?", (chat.id, admin_id))
                 await db.commit()
-            await message.reply_text(f"✅ ادمین {admin_id} از حفاظت خارج شد.")
+            await message.reply_text(f" ادمین {admin_id} از حفاظت خارج شد.")
         except ValueError:
             await message.reply_text("شناسهٔ عددی کاربر را وارد کن.")
     elif command == "!guardstatus" and chat and chat.type in ("group", "supergroup"):
@@ -1055,41 +1086,41 @@ async def owner_admin_commands(update, context, message):
 
 def main_panel_keyboard():
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("🛡 مدیریت ضدالصاق و قفل ادیت", callback_data="ui:moderation")],
-        [InlineKeyboardButton("👮 حفاظت از ادمین‌ها", callback_data="ui:guard")],
-        [InlineKeyboardButton("📤 آپلودر زمان‌بندی‌شده", callback_data="ui:uploader")],
-        [InlineKeyboardButton("🧹 پاک‌سازی گروه", callback_data="ui:cleanup")],
-        [InlineKeyboardButton("📷 ارسال تکی عکس / ویدئو / استیکر", callback_data="ui:direct_media")],
-        [InlineKeyboardButton("📱 ساخت سشن اصلی", callback_data="ui:session_login")],
-        [InlineKeyboardButton("➕ افزودن سشن از هر حساب مستقل", callback_data="ui:session_add")],
-        [InlineKeyboardButton("🧾 وضعیت نشست‌ها", callback_data="ui:sessions_status")],
-        [InlineKeyboardButton("📊 وضعیت قابلیت‌ها", callback_data="ui:status")],
+        [InlineKeyboardButton(" مدیریت ضدالصاق و قفل ادیت", callback_data="ui:moderation")],
+        [InlineKeyboardButton(" حفاظت از ادمین‌ها", callback_data="ui:guard")],
+        [InlineKeyboardButton(" آپلودر زمان‌بندی‌شده", callback_data="ui:uploader")],
+        [InlineKeyboardButton(" پاک‌سازی گروه", callback_data="ui:cleanup")],
+        [InlineKeyboardButton("ارسال عکس / ویدئو / استیکر", callback_data="ui:direct_media")],
+        [InlineKeyboardButton(" ساخت سشن اصلی", callback_data="ui:session_login")],
+        [InlineKeyboardButton(" افزودن سشن از هر حساب مستقل", callback_data="ui:session_add")],
+        [InlineKeyboardButton(" وضعیت نشست‌ها", callback_data="ui:sessions_status")],
+        [InlineKeyboardButton(" وضعیت قابلیت‌ها", callback_data="ui:status")],
     ])
 
 def moderation_keyboard():
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("✅ فعال‌سازی ضدالصاق", callback_data="ui:dup_on"), InlineKeyboardButton("⛔ خاموش‌کردن ضدالصاق", callback_data="ui:dup_off")],
-        [InlineKeyboardButton("🔒 فعال‌سازی قفل ادیت", callback_data="ui:edit_on"), InlineKeyboardButton("🔓 خاموش‌کردن قفل ادیت", callback_data="ui:edit_off")],
-        [InlineKeyboardButton("⬅️ بازگشت", callback_data="ui:home")],
+        [InlineKeyboardButton(" فعال‌سازی ضدالصاق", callback_data="ui:dup_on"), InlineKeyboardButton(" خاموش‌کردن ضدالصاق", callback_data="ui:dup_off")],
+        [InlineKeyboardButton(" فعال‌سازی قفل ادیت", callback_data="ui:edit_on"), InlineKeyboardButton(" خاموش‌کردن قفل ادیت", callback_data="ui:edit_off")],
+        [InlineKeyboardButton(" بازگشت", callback_data="ui:home")],
     ])
 
 def guard_keyboard():
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("➕ افزودن ادمین تحت حفاظت", callback_data="ui:guard_add")],
-        [InlineKeyboardButton("➖ حذف ادمین از حفاظت", callback_data="ui:guard_remove")],
-        [InlineKeyboardButton("📋 فهرست ادمین‌های تحت حفاظت", callback_data="ui:guard_list")],
-        [InlineKeyboardButton("🛡 روشن‌کردن ضدتبر", callback_data="ui:guard_on"), InlineKeyboardButton("خاموش‌کردن ضدتبر", callback_data="ui:guard_off")],
-        [InlineKeyboardButton("⬅️ بازگشت", callback_data="ui:home")],
+        [InlineKeyboardButton(" افزودن ادمین تحت حفاظت", callback_data="ui:guard_add")],
+        [InlineKeyboardButton(" حذف ادمین از حفاظت", callback_data="ui:guard_remove")],
+        [InlineKeyboardButton(" فهرست ادمین‌های تحت حفاظت", callback_data="ui:guard_list")],
+        [InlineKeyboardButton(" روشن‌کردن ضدتبر", callback_data="ui:guard_on"), InlineKeyboardButton("خاموش‌کردن ضدتبر", callback_data="ui:guard_off")],
+        [InlineKeyboardButton(" بازگشت", callback_data="ui:home")],
     ])
 
 def uploader_panel_keyboard():
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("🎯 تنظیم گروه مقصد", callback_data="ui:upload_target")],
-        [InlineKeyboardButton("🕘 تنظیم ساعت ارسال", callback_data="ui:upload_time")],
-        [InlineKeyboardButton("▶️ روشن‌کردن زمان‌بندی", callback_data="ui:upload_on"), InlineKeyboardButton("⏹ خاموش‌کردن", callback_data="ui:upload_off")],
-        [InlineKeyboardButton("📊 وضعیت آپلودر", callback_data="ui:upload_status")],
-        [InlineKeyboardButton("🗑 پاک‌کردن صف رسانه‌ها", callback_data="ui:upload_clear")],
-        [InlineKeyboardButton("⬅️ بازگشت", callback_data="ui:home")],
+        [InlineKeyboardButton(" تنظیم گروه مقصد", callback_data="ui:upload_target")],
+        [InlineKeyboardButton(" تنظیم ساعت ارسال", callback_data="ui:upload_time")],
+        [InlineKeyboardButton(" روشن‌کردن زمان‌بندی", callback_data="ui:upload_on"), InlineKeyboardButton(" خاموش‌کردن", callback_data="ui:upload_off")],
+        [InlineKeyboardButton(" وضعیت آپلودر", callback_data="ui:upload_status")],
+        [InlineKeyboardButton(" پاک‌کردن صف رسانه‌ها", callback_data="ui:upload_clear")],
+        [InlineKeyboardButton(" بازگشت", callback_data="ui:home")],
     ])
 
 async def command_panel(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1158,9 +1189,9 @@ async def panel_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.message.reply_text(
             "نوع رسانه‌ای را برای ارسال مستقیم به گروه انتخاب کن:",
             reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("📷 عکس", callback_data="ui:direct_photo"), InlineKeyboardButton("🎥 ویدئو", callback_data="ui:direct_video")],
-                [InlineKeyboardButton("🎭 استیکر", callback_data="ui:direct_sticker")],
-                [InlineKeyboardButton("⬅️ بازگشت", callback_data="ui:home")]
+                [InlineKeyboardButton(" عکس", callback_data="ui:direct_photo"), InlineKeyboardButton(" ویدئو", callback_data="ui:direct_video")],
+                [InlineKeyboardButton(" استیکر", callback_data="ui:direct_sticker")],
+                [InlineKeyboardButton(" بازگشت", callback_data="ui:home")]
             ])
         )
         return
@@ -1227,8 +1258,8 @@ async def panel_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "ui:dup_off": ("dup_off", "شناسه عددی گروه را برای غیرفعال‌سازی ضدالصاق ارسال کن."),
         "ui:edit_on": ("edit_on", "شناسه عددی گروه را برای فعال‌سازی قفل ادیت ارسال کن."),
         "ui:edit_off": ("edit_off", "شناسه عددی گروه را برای غیرفعال‌سازی قفل ادیت ارسال کن."),
-        "ui:guard_add": ("guard_add", "شناسه عددی گروه و سپس شناسه عددی ادمین را با فاصله ارسال کن. نمونه: -1001234567890 123456789"),
-        "ui:guard_remove": ("guard_remove", "شناسه عددی گروه و شناسه عددی ادمین را با فاصله ارسال کن."),
+        "ui:guard_add": ("guard_add", "ابتدا شناسه عددی گروه را ارسال کن."),
+        "ui:guard_remove": ("guard_remove", "ابتدا شناسه عددی گروه را ارسال کن."),
         "ui:guard_list": ("guard_list", "شناسه عددی گروه را ارسال کن تا فهرست ادمین‌های تحت حفاظت نمایش داده شود."),
         "ui:guard_on": ("guard_on", "شناسه عددی گروه را برای روشن‌کردن ضدتبر ارسال کن."),
         "ui:guard_off": ("guard_off", "شناسه عددی گروه را برای خاموش‌کردن ضدتبر ارسال کن."),
@@ -1340,10 +1371,10 @@ async def panel_private_text(update: Update, context: ContextTypes.DEFAULT_TYPE)
             global owner_client
             if flow.get("is_extra"):
                 extra_session_clients[flow["session_path"]] = client
-                success_text = f"✅ حساب مستقل با موفقیت ثبت شد. نام: {getattr(me, 'first_name', '')} | شناسه: {me.id} | محدودیت‌ها و وضعیت اتصال این حساب مستقل ثبت می‌شود."
+                success_text = f" حساب مستقل با موفقیت ثبت شد. نام: {getattr(me, 'first_name', '')} | شناسه: {me.id} | محدودیت‌ها و وضعیت اتصال این حساب مستقل ثبت می‌شود."
             else:
                 owner_client = client
-                success_text = "✅ سشن اصلی حساب مالک ساخته شد. اکنون می‌توانی قابلیت‌های ربات را اجرا کنی."
+                success_text = " سشن اصلی حساب مالک ساخته شد. اکنون می‌توانی قابلیت‌های ربات را اجرا کنی."
             session_login_flow.pop(OWNER_ID, None)
             context.user_data.pop("panel_pending", None)
             await msg.reply_text(success_text, reply_markup=main_panel_keyboard())
@@ -1351,7 +1382,7 @@ async def panel_private_text(update: Update, context: ContextTypes.DEFAULT_TYPE)
             except Exception: pass
             return
         except Exception as exc:
-            await msg.reply_text(f"⚠️ ورود کامل نشد: {type(exc).__name__}: {exc}")
+            await msg.reply_text(f" ورود کامل نشد: {type(exc).__name__}: {exc}")
             return
     try:
         if action in ("dup_on", "dup_off", "edit_on", "edit_off", "guard_list", "guard_on", "guard_off", "cleanup"):
@@ -1369,27 +1400,46 @@ async def panel_private_text(update: Update, context: ContextTypes.DEFAULT_TYPE)
                 async with aiosqlite.connect(DB_PATH) as db:
                     await db.execute("UPDATE group_settings SET auto_demote_enabled=? WHERE group_id=?", (int(enabled), group_id))
                     await db.commit()
-                await msg.reply_text(f"✅ ضدتبر برای گروه {group_id} {'روشن' if enabled else 'خاموش'} شد.", reply_markup=guard_keyboard())
+                await msg.reply_text(f" ضدتبر برای گروه {group_id} {'روشن' if enabled else 'خاموش'} شد.", reply_markup=guard_keyboard())
             elif action == "cleanup":
                 await cleanup_command(update, context, group_id)
             else:
                 column = "duplicate_enabled" if action.startswith("dup_") else "edit_lock_enabled"
                 enabled = action.endswith("on")
                 await panel_toggle_group(context, group_id, column, enabled)
-                await msg.reply_text(f"✅ {'فعال' if enabled else 'غیرفعال'} شد.\nگروه: {group_id}")
+                await msg.reply_text(f" {'فعال' if enabled else 'غیرفعال'} شد.\nگروه: {group_id}")
         elif action in ("guard_add", "guard_remove"):
             parts = value.split()
+            if len(parts) == 1:
+                if not re.fullmatch(r"-[1-9][0-9]{0,15}", parts[0]):
+                    raise ValueError("شناسه گروه باید عددی و منفی باشد.")
+                group_id = int(parts[0])
+                context.user_data["panel_pending"] = f"{action}_admin:{group_id}"
+                await msg.reply_text("اکنون شناسه عددی ادمین را ارسال کن.")
+                return
             if len(parts) != 2 or not re.fullmatch(r"-[1-9][0-9]{0,15}", parts[0]) or not parts[1].isdigit():
-                raise ValueError("فرمت صحیح: شناسه گروه و شناسه ادمین، هر دو عددی.")
+                raise ValueError("شناسه گروه و شناسه ادمین را جداگانه و به صورت عددی وارد کن.")
             group_id, admin_id = int(parts[0]), int(parts[1])
-            await ensure_group(group_id)
-            async with aiosqlite.connect(DB_PATH) as db:
-                if action == "guard_add":
-                    await db.execute("INSERT OR IGNORE INTO selected_admins VALUES(?,?)", (group_id, admin_id))
-                else:
+            if action == "guard_add":
+                await promote_guarded_admin(context, group_id, admin_id)
+            else:
+                async with aiosqlite.connect(DB_PATH) as db:
                     await db.execute("DELETE FROM selected_admins WHERE group_id=? AND admin_id=?", (group_id, admin_id))
-                await db.commit()
-            await msg.reply_text(f"✅ ادمین {admin_id} در فهرست حفاظت گروه {group_id} {'ثبت شد' if action == 'guard_add' else 'حذف شد'}.", reply_markup=guard_keyboard())
+                    await db.commit()
+            await msg.reply_text(f"ادمین {admin_id} برای گروه {group_id} {'ارتقا یافت و تحت حفاظت ثبت شد' if action == 'guard_add' else 'از حفاظت خارج شد'}.", reply_markup=guard_keyboard())
+        elif action.startswith(("guard_add_admin:", "guard_remove_admin:")):
+            mode, raw_group_id = action.split(":", 1)
+            group_id = int(raw_group_id)
+            if not value.isdigit() or int(value) <= 0:
+                raise ValueError("شناسه ادمین باید یک عدد مثبت باشد.")
+            admin_id = int(value)
+            if mode == "guard_add_admin":
+                await promote_guarded_admin(context, group_id, admin_id)
+            else:
+                async with aiosqlite.connect(DB_PATH) as db:
+                    await db.execute("DELETE FROM selected_admins WHERE group_id=? AND admin_id=?", (group_id, admin_id))
+                    await db.commit()
+            await msg.reply_text(f"ادمین {admin_id} برای گروه {group_id} {'ارتقا یافت و تحت حفاظت ثبت شد' if mode == 'guard_add_admin' else 'از حفاظت خارج شد'}.", reply_markup=guard_keyboard())
         elif action == "direct_media_group":
             if not re.fullmatch(r"-[1-9][0-9]{0,15}", value):
                 raise ValueError("شناسه گروه باید عددی و منفی باشد.")
@@ -1419,17 +1469,17 @@ async def panel_private_text(update: Update, context: ContextTypes.DEFAULT_TYPE)
             async with aiosqlite.connect(DB_PATH) as db:
                 await db.execute("UPDATE uploader_config SET target_id=? WHERE id=1", (int(value),))
                 await db.commit()
-            await msg.reply_text(f"✅ گروه مقصد ثبت شد: {value}", reply_markup=uploader_panel_keyboard())
+            await msg.reply_text(f" گروه مقصد ثبت شد: {value}", reply_markup=uploader_panel_keyboard())
         elif action == "upload_time":
             if not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", value):
                 raise ValueError("ساعت باید به شکل HH:MM باشد؛ نمونه 21:30")
             async with aiosqlite.connect(DB_PATH) as db:
                 await db.execute("UPDATE uploader_config SET start_time=? WHERE id=1", (value,))
                 await db.commit()
-            await msg.reply_text(f"✅ ساعت ارسال روی {value} به وقت ایران تنظیم شد.", reply_markup=uploader_panel_keyboard())
+            await msg.reply_text(f" ساعت ارسال روی {value} به وقت ایران تنظیم شد.", reply_markup=uploader_panel_keyboard())
         context.user_data.pop("panel_pending", None)
     except Exception as exc:
-        await msg.reply_text(f"⚠️ عملیات انجام نشد: {type(exc).__name__}: {exc}\nمقدار معتبر را دوباره ارسال کن.")
+        await msg.reply_text(f" عملیات انجام نشد: {type(exc).__name__}: {exc}\nمقدار معتبر را دوباره ارسال کن.")
 
 async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     message = update.effective_message
