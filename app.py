@@ -787,7 +787,8 @@ async def uploader_init_db():
             id INTEGER PRIMARY KEY CHECK(id=1),
             target_id INTEGER,
             start_time TEXT,
-            enabled INTEGER NOT NULL DEFAULT 0
+            enabled INTEGER NOT NULL DEFAULT 0,
+            enabled_since TEXT
         );
         INSERT OR IGNORE INTO uploader_config(id,enabled) VALUES(1,0);
         CREATE TABLE IF NOT EXISTS uploader_media(
@@ -801,13 +802,17 @@ async def uploader_init_db():
             sent INTEGER NOT NULL DEFAULT 0
         );
         """)
+        cur = await db.execute("PRAGMA table_info(uploader_config)")
+        uploader_columns = {row[1] for row in await cur.fetchall()}
+        if "enabled_since" not in uploader_columns:
+            await db.execute("ALTER TABLE uploader_config ADD COLUMN enabled_since TEXT")
         await db.commit()
 
 async def uploader_config():
     async with aiosqlite.connect(DB_PATH) as db:
-        cur = await db.execute("SELECT target_id,start_time,enabled FROM uploader_config WHERE id=1")
+        cur = await db.execute("SELECT target_id,start_time,enabled,enabled_since FROM uploader_config WHERE id=1")
         row = await cur.fetchone()
-    return row or (None, None, 0)
+    return row or (None, None, 0, None)
 
 def uploader_keyboard():
     return InlineKeyboardMarkup([
@@ -817,7 +822,7 @@ def uploader_keyboard():
     ])
 
 async def uploader_status_text():
-    target, start_time, enabled = await uploader_config()
+    target, start_time, enabled, enabled_since = await uploader_config()
     async with aiosqlite.connect(DB_PATH) as db:
         cur = await db.execute("SELECT COUNT(*) FROM uploader_media")
         count = int((await cur.fetchone())[0])
@@ -965,16 +970,17 @@ async def uploader_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     await uploader_init_db()
     if query.data == "up_on":
-        target, start_time, _ = await uploader_config()
+        target, start_time, _, _ = await uploader_config()
         if not target or not start_time:
             await query.answer("اول گروه مقصد و ساعت را تنظیم کن.", show_alert=True); return
         async with aiosqlite.connect(DB_PATH) as db:
-            await db.execute("UPDATE uploader_config SET enabled=1 WHERE id=1")
+            enabled_since = datetime.now(TEHRAN).isoformat(timespec="seconds")
+            await db.execute("UPDATE uploader_config SET enabled=1,enabled_since=? WHERE id=1", (enabled_since,))
             await db.commit()
         await query.answer("زمان‌بندی روشن شد.")
     elif query.data == "up_off":
         async with aiosqlite.connect(DB_PATH) as db:
-            await db.execute("UPDATE uploader_config SET enabled=0 WHERE id=1")
+            await db.execute("UPDATE uploader_config SET enabled=0,enabled_since=NULL WHERE id=1")
             await db.commit()
         await query.answer("آپلودر خاموش شد.")
     else:
@@ -985,13 +991,19 @@ async def uploader_loop(app):
     await uploader_init_db()
     while True:
         try:
-            target, start_time, enabled = await uploader_config()
+            target, start_time, enabled, enabled_since = await uploader_config()
             if not enabled or not target or not start_time:
                 await asyncio.sleep(5); continue
             now = datetime.now(TEHRAN)
             hh, mm = map(int, start_time.split(":"))
             scheduled = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
-            if now < scheduled:
+            enabled_date = None
+            if enabled_since:
+                try:
+                    enabled_date = datetime.fromisoformat(enabled_since).astimezone(TEHRAN).date()
+                except (TypeError, ValueError):
+                    enabled_date = now.date()
+            if now < scheduled and enabled_date in (None, now.date()):
                 await asyncio.sleep(min((scheduled-now).total_seconds(), 30)); continue
             day = now.date().isoformat()
             async with aiosqlite.connect(DB_PATH) as db:
@@ -1000,7 +1012,7 @@ async def uploader_loop(app):
             if not media:
                 await asyncio.sleep(5); continue
             for item_id, media_type, file_id, caption in media:
-                target, start_time, enabled = await uploader_config()
+                target, start_time, enabled, enabled_since = await uploader_config()
                 if not enabled: break
                 try:
                     if media_type == "photo":
@@ -1290,7 +1302,7 @@ async def panel_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await db.commit()
             await query.answer("صف رسانه‌ها پاک شد.")
         elif data in ("ui:upload_on", "ui:upload_off"):
-            target, start_time, _ = await uploader_config()
+            target, start_time, _, _ = await uploader_config()
             if data == "ui:upload_on" and (not target or not start_time):
                 await query.answer("ابتدا گروه مقصد و ساعت ارسال را تنظیم کن.", show_alert=True)
                 return
@@ -1303,8 +1315,10 @@ async def panel_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     await query.answer(f"آپلودر فعال نشد: {exc}", show_alert=True)
                     return
             enabled = data == "ui:upload_on"
+            enabled_since = datetime.now(TEHRAN).isoformat(timespec="seconds") if enabled else None
             async with aiosqlite.connect(DB_PATH) as db:
-                await db.execute("UPDATE uploader_config SET enabled=? WHERE id=1", (int(enabled),))
+                await db.execute("UPDATE uploader_config SET enabled=?,enabled_since=? WHERE id=1",
+                                 (int(enabled), enabled_since))
                 await db.commit()
             await query.answer("آپلودر روشن شد." if enabled else "آپلودر خاموش شد.")
         return
