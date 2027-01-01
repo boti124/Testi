@@ -1,3 +1,0 @@
-python-telegram-bot>=20.7,<22
-aiosqlite>=0.19
-Telethon>=1.34
